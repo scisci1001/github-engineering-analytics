@@ -35,13 +35,13 @@ A key design goal is to use MongoDB where its document-oriented model provides a
 
 ## 3. Current Project Status
 
-**Current phase:** Project definition and architecture planning
+**Current phase:** Implementation — repository management API and persistence
 
 **Overall status:** 🟡 In progress
 
-**Current milestone:** Define the MVP data requirements and MongoDB model before implementation.
+**Current milestone:** Repository registration and read endpoints implemented; real registration E2E verified; full automated suite green (29 tests).
 
-**Next step:** Begin implementation planning for the first coding phase.
+**Next step:** Implement repository listing with bounded offset-based pagination.
 
 ---
 
@@ -1170,6 +1170,58 @@ Add:
 The full test suite has been executed successfully after this slice was added.
 
 **Decision summary:** Repository registration is implemented through a thin FastAPI route, an application-level orchestration service, the GitHub client abstraction, and the MongoDB repository abstraction. The first protected write endpoint is now available.
+
+---
+
+### I-018 — Repository Persistence Implementation and Real Registration E2E
+
+**Status:** Implemented and verified locally.
+
+The repository persistence slice uses a framework-independent `GitHubRepository` dataclass, an application-level `RepositoryRepository` protocol, and explicit MongoDB document mapping. BSON/ObjectId and PyMongo remain infrastructure concerns.
+
+Files:
+
+```text
+domain/repository.py
+application/repository_repository.py
+infrastructure/mongodb/repository_mapper.py
+infrastructure/mongodb/repository_repository.py
+```
+
+The MongoDB implementation provides `upsert`, `find_by_id`, and `find_by_full_name`. Upserts use the stable GitHub `github_id` as the filter and `find_one_and_update` with `upsert=True` and `ReturnDocument.AFTER`. The internal ID and `created_at` remain stable; `updated_at` is refreshed. Invalid ObjectId strings return no result.
+
+On 2026-11-17 (UTC), two real `POST /repositories` requests for `fastapi/fastapi` returned the same internal ID and `created_at`, while `updated_at` and `github_updated_at` advanced. The stored document was confirmed in MongoDB Compass. This verifies duplicate-safe repository registration in the real local GitHub/MongoDB path, not full PR/issue synchronization.
+
+An initial HTTP 500 disappeared after replacing a non-ASCII API key with an ASCII key. The current implementation uses `secrets.compare_digest` on strings, which requires ASCII-only strings. This is a plausible cause, but no traceback was supplied. Robust handling of invalid/non-ASCII keys and explicit configuration validation remain pending. The GitHub token and local API key are separate credentials. Use ASCII-safe randomly generated API keys and keep secrets outside version control.
+
+The timestamps returned by the current API lack an explicit timezone offset. UTC-aware decoding and serialization should be reviewed before implementing timestamp-based incremental synchronization.
+
+---
+
+### I-019 — Read-only Repository Endpoints
+
+**Status:** Implemented; automated tests passed on 2026-12-06.
+
+```text
+GET /repositories/{repository_id}
+GET /repositories/by-name/{owner}/{repo}
+```
+
+Both endpoints read existing MongoDB data through `RepositoryService` and the existing persistence protocol. Neither requires an API key nor calls GitHub or performs an upsert. Routes return the existing `RepositoryResponse` schema. Missing repositories and invalid internal ObjectId strings produce HTTP 404 through the existing centralized `RepositoryNotFoundError` handler.
+
+The service now exposes `get_by_id` and `get_by_full_name`, raising a domain error when the persistence lookup returns no document. The MongoDB implementation and protocol required no changes for this slice.
+
+Updated files:
+
+```text
+src/github_analytics/api/repositories.py
+src/github_analytics/application/repository_service.py
+tests/api/test_repositories.py
+tests/integration/mongodb/test_repository_repository.py
+tests/unit/services/test_repository_service.py
+```
+
+The full local suite (`uv run pytest`) reported **29 passed in 20.35s**, with no warnings shown. Manual live requests to the two new GET endpoints have not yet been explicitly confirmed.
 
 ---
 
@@ -3090,47 +3142,58 @@ docs/architecture.md
 
 ### Phase 2 — Project Skeleton
 
-- ⬜ Initialize Python project with isolated environment
-- ⬜ Add `uv` project/dependency management
-- ⬜ Add FastAPI
-- ⬜ Add MongoDB connection
-- ⬜ Add `pydantic-settings` configuration
+- ✅ Initialize Python project with isolated environment
+- ✅ Add `uv` project/dependency management
+- ✅ Add FastAPI
+- ✅ Add MongoDB connection
+- ✅ Add `pydantic-settings` configuration
 - ⬜ Add structured logging and correlation IDs
-- ⬜ Add `/health` endpoint
-- ⬜ Add test infrastructure
-- ⬜ Add Ruff lint/format and mypy type checking
-- ⬜ Add Docker Compose for MongoDB development instance
-- ⬜ Add `.env.example` and `.gitignore` secret rules
+- ✅ Add `/health` endpoint
+- ✅ Add test infrastructure
+- ✅ Add Ruff lint/format and mypy type checking
+- ✅ Add Docker Compose for MongoDB development instance
+- ✅ Add `.env.example` and `.gitignore` secret rules
 
 ---
 
 ### Phase 3 — GitHub API Client
 
-- ⬜ Implement authentication
-- ⬜ Implement repository metadata retrieval
+- ✅ Implement authentication
+- ✅ Implement repository metadata retrieval
 - ⬜ Implement GitHub Link-header pagination
 - ⬜ Implement pull request retrieval
 - ⬜ Implement review retrieval
 - ⬜ Implement issue retrieval
 - ⬜ Implement commit retrieval
-- ⬜ Handle API errors
-- ⬜ Handle GitHub rate limits and reset semantics
+- 🟡 Handle API errors (repository HTTP response mapping implemented; transport failures remain pending)
+- 🟡 Handle GitHub rate limits and reset semantics (initial detection implemented; full reset/retry behavior pending)
 - ⬜ Implement bounded retry/backoff
-- ⬜ Add GitHub API client tests
+- ✅ Add GitHub API client tests
 
 ---
 
 ### Phase 4 — Persistence
 
-- ⬜ Implement repository persistence
+- ✅ Implement repository persistence
 - ⬜ Implement pull request persistence
 - ⬜ Implement embedded review persistence in pull requests
 - ⬜ Implement embedded commit persistence in pull requests
 - ⬜ Implement issue persistence
-- ⬜ Implement indexes
-- ⬜ Implement idempotent upserts
-- ⬜ Add MongoDB schema validation where useful
-- ⬜ Add persistence integration tests
+- ✅ Implement indexes
+- 🟡 Implement idempotent upserts (repositories verified; PRs/issues pending)
+- ✅ Add MongoDB schema validation where useful
+- ✅ Add persistence integration tests
+
+---
+
+### Repository Management API — Implementation Checkpoint
+
+- ✅ Protected repository registration
+- ✅ Real local registration E2E and duplicate-safe upsert
+- ✅ Read endpoints by ID and full name (automated tests passed)
+- ⬜ Manual read endpoint smoke checks
+- ⬜ Repository listing and pagination
+- ⬜ API security and input validation hardening
 
 ---
 
@@ -3400,26 +3463,28 @@ The purpose of this document is to prevent loss of project context between conve
 
 ## 15. Next Action
 
-### NEXT: Perform the first real local end-to-end repository registration
+### NEXT: Implement repository list endpoint with pagination
 
-The first repository API slice is implemented and the complete automated test suite is green.
+Repository registration has been verified against real GitHub and local MongoDB. Both read endpoints are implemented and the full automated suite passes.
 
-The next milestone is a controlled real local E2E check:
+Proposed next API contract:
 
-1. configure a local `API_KEY`,
-2. optionally configure `GITHUB_TOKEN` for authenticated GitHub REST access,
-3. start local MongoDB,
-4. run the database initializer,
-5. start FastAPI,
-6. call `POST /repositories` with a real public repository such as `fastapi/fastapi`,
-7. verify the HTTP response,
-8. verify the persisted repository document in MongoDB/Compass,
-9. repeat the same request and confirm idempotent upsert behavior,
-10. only after this succeeds, add read-only repository endpoints.
+```text
+GET /repositories?offset=0&limit=20
+```
 
-Keep the first E2E test manual and controlled.
+- Use bounded offset-based pagination for the small repository collection.
+- Validate non-negative offset and positive, capped limit.
+- Use deterministic ordering with a unique tie-breaker where needed.
+- Include total matching repository count and pagination metadata in a reusable response model.
+- Extend the persistence protocol, MongoDB implementation, service, and thin API route.
+- Keep the endpoint read-only, without API-key requirement or GitHub calls.
+- Test empty results, page boundaries, stable ordering, invalid parameters, and total count.
+- Run the entire suite with `uv run pytest`.
 
-Do not begin pull request/issue synchronization until repository registration is verified against the real GitHub API and local MongoDB.
+The precise sort order, maximum limit, and response fields are to be finalized during implementation. Cursor-based pagination may be more appropriate for larger PR and issue collections.
+
+Subsequent milestones: API security/input validation hardening, UTC timestamp review, GitHub pagination and retry/backoff, then pull request and issue synchronization. Manual GET smoke checks remain useful but are not yet reported as completed.
 
 ---
 
@@ -3477,6 +3542,8 @@ Do not begin pull request/issue synchronization until repository registration is
 | I-015 | Set uv link-mode=copy to avoid cross-filesystem hardlink fallback warnings on the Windows dev machine | ✅ Confirmed |
 | I-016 | Add async GitHub REST repository client with explicit API versioning, domain error mapping, and MockTransport tests | ✅ Implemented |
 | I-017 | Add RepositoryService and protected POST /repositories with centralized exception mapping and tests | ✅ Implemented |
+| I-018 | Implement repository persistence and verify real duplicate-safe registration against GitHub and MongoDB | ✅ Implemented |
+| I-019 | Add read-only repository lookup endpoints and validate the full automated suite | ✅ Implemented |
 
 ---
 
@@ -3768,6 +3835,28 @@ Do not begin pull request/issue synchronization until repository registration is
 - API tests added with dependency overrides and no real GitHub calls.
 - Full automated test suite executed successfully: all tests green.
 - Next task: perform the first real local E2E repository registration against GitHub and MongoDB.
+
+---
+
+### 2026-11-17 — Real repository registration E2E (UTC)
+
+- Registered `fastapi/fastapi` through Swagger and received HTTP 201.
+- Repeated registration preserved the internal ID and creation timestamp while updating the existing document.
+- Confirmed the repository document in MongoDB Compass; the database overview had not refreshed immediately.
+- Replacing a non-ASCII local API key resolved an initial HTTP 500; defensive validation remains pending.
+- Repository persistence and real registration verified; PR/issue synchronization is not yet implemented.
+
+---
+
+### 2026-12-06 — Repository read API and regression test verification
+
+- Continued from the supplied `PROJECT.zip` baseline (PROJECT.md v12).
+- Added GET endpoints by internal ID and owner/repository name.
+- Reused the existing persistence abstraction and centralized 404 handling.
+- Added/extended API, service, and MongoDB repository tests.
+- User ran `uv run pytest` locally: 29 passed in 20.35s; no warnings shown.
+- Manual live GET smoke checks have not been explicitly reported.
+- Next task: repository list endpoint with pagination.
 
 ---
 

@@ -27,6 +27,9 @@ async def test_upsert_inserts_repository(
     assert saved.github_id == 1
     assert saved.created_at is not None
     assert saved.updated_at is not None
+    assert await repository_store.find_by_id(saved.id) == saved
+    assert await repository_store.find_by_id("507f1f77bcf86cd799439012") is None
+    assert await repository_store.find_by_full_name("missing/repo") is None
 
 
 async def test_upsert_updates_existing_repository_without_duplicate(

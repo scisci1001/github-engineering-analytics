@@ -1,6 +1,9 @@
 from dataclasses import replace
 
+import pytest
+
 from github_analytics.application.repository_service import RepositoryService
+from github_analytics.domain.errors import RepositoryNotFoundError
 from github_analytics.domain.repository import GitHubRepository
 
 
@@ -24,7 +27,7 @@ class FakeRepositoryRepository:
         return self.saved
 
     async def find_by_id(self, repository_id: str) -> GitHubRepository | None:
-        return None
+        return self.saved if self.saved.id == repository_id else None
 
     async def find_by_full_name(self, full_name: str) -> GitHubRepository | None:
         return self.saved if self.saved.full_name == full_name else None
@@ -54,3 +57,24 @@ async def test_register_fetches_from_github_and_persists() -> None:
     assert github_client.requested_full_name == "fastapi/fastapi"
     assert repository_repository.upserted == github_repository
     assert result == saved_repository
+
+
+@pytest.mark.parametrize("method, identifier", [
+    ("get_by_id", "507f1f77bcf86cd799439011"),
+    ("get_by_full_name", "fastapi/fastapi"),
+])
+async def test_lookup_reads_only_from_persistence(method: str, identifier: str) -> None:
+    saved = GitHubRepository(
+        id="507f1f77bcf86cd799439011", github_id=123, owner="fastapi",
+        name="fastapi", full_name="fastapi/fastapi", default_branch="master",
+        html_url="https://github.com/fastapi/fastapi",
+    )
+    github = FakeGitHubClient(saved)
+    store = FakeRepositoryRepository(saved)
+    service = RepositoryService(github, store)
+    lookup = service.get_by_id if method == "get_by_id" else service.get_by_full_name
+    assert await lookup(identifier) == saved
+    with pytest.raises(RepositoryNotFoundError):
+        await lookup("missing")
+    assert github.requested_full_name is None
+    assert store.upserted is None

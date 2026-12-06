@@ -20,3 +20,22 @@ async def register_repository(
 ) -> RepositoryResponse:
     repository = await service.register(request.full_name)
     return RepositoryResponse.from_domain(repository)
+
+
+@router.get("/by-name/{owner}/{repo}", response_model=RepositoryResponse, responses={404: {"description": "Repository not found"}})
+async def get_repository_by_name(
+    owner: str,
+    repo: str,
+    service: RepositoryService = Depends(get_repository_service),
+) -> RepositoryResponse:
+    repository = await service.get_by_full_name(f"{owner}/{repo}")
+    return RepositoryResponse.from_domain(repository)
+
+
+@router.get("/{repository_id}", response_model=RepositoryResponse, responses={404: {"description": "Repository not found"}})
+async def get_repository_by_id(
+    repository_id: str,
+    service: RepositoryService = Depends(get_repository_service),
+) -> RepositoryResponse:
+    repository = await service.get_by_id(repository_id)
+    return RepositoryResponse.from_domain(repository)
