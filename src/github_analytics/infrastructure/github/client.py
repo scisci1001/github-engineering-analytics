@@ -5,6 +5,7 @@ import httpx
 from github_analytics.application.github_repository_client import GitHubRepositoryClient
 from github_analytics.domain.errors import GitHubApiError, GitHubRateLimitError, RepositoryNotFoundError
 from github_analytics.domain.repository import GitHubRepository
+from github_analytics.domain.repository_name import split_repository_name
 
 
 class HttpGitHubRepositoryClient(GitHubRepositoryClient):
@@ -32,7 +33,7 @@ class HttpGitHubRepositoryClient(GitHubRepositoryClient):
         self._headers = headers
 
     async def get_repository(self, full_name: str) -> GitHubRepository:
-        owner, repository_name = _split_full_name(full_name)
+        owner, repository_name = split_repository_name(full_name)
 
         response = await self._client.get(
             f"/repos/{owner}/{repository_name}",
@@ -73,15 +74,6 @@ class HttpGitHubRepositoryClient(GitHubRepositoryClient):
     async def close(self) -> None:
         if self._owns_client:
             await self._client.aclose()
-
-
-def _split_full_name(full_name: str) -> tuple[str, str]:
-    parts = full_name.split("/", maxsplit=1)
-
-    if len(parts) != 2 or not parts[0] or not parts[1]:
-        raise ValueError("Repository full name must have the form 'owner/repository'")
-
-    return parts[0], parts[1]
 
 
 def _parse_github_datetime(value: str | None) -> datetime | None:

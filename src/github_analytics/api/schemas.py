@@ -1,9 +1,10 @@
 from datetime import datetime
 from typing import Generic, TypeVar
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from github_analytics.domain.repository import GitHubRepository
+from github_analytics.domain.repository_name import split_repository_name
 
 
 class RepositoryCreateRequest(BaseModel):
@@ -11,6 +12,13 @@ class RepositoryCreateRequest(BaseModel):
         examples=["fastapi/fastapi"],
         description="GitHub repository in owner/name form.",
     )
+
+
+    @field_validator("full_name")
+    @classmethod
+    def validate_full_name(cls, value: str) -> str:
+        split_repository_name(value)
+        return value
 
 
 class RepositoryResponse(BaseModel):
