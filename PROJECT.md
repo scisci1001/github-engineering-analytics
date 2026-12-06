@@ -39,9 +39,9 @@ A key design goal is to use MongoDB where its document-oriented model provides a
 
 **Overall status:** 🟡 In progress
 
-**Current milestone:** Repository listing and API hardening code delivered; local regression verification pending. Last confirmed suite: 29 tests passed; registration E2E verified.
+**Current milestone:** Repository listing and UTC timestamp handling verified by a successful live GET request on 2026-12-06. API hardening delivered; full local regression verification pending. Last confirmed full suite: 29 tests passed; registration E2E verified.
 
-**Next step:** Verify repository pagination and API hardening locally; then review UTC timestamps.
+**Next step:** Implement GitHub Link-header pagination after running the full local regression suite and checking outstanding API security/input validation cases.
 
 ---
 
@@ -1192,9 +1192,9 @@ The MongoDB implementation provides `upsert`, `find_by_id`, and `find_by_full_na
 
 On 2026-11-17 (UTC), two real `POST /repositories` requests for `fastapi/fastapi` returned the same internal ID and `created_at`, while `updated_at` and `github_updated_at` advanced. The stored document was confirmed in MongoDB Compass. This verifies duplicate-safe repository registration in the real local GitHub/MongoDB path, not full PR/issue synchronization.
 
-An initial HTTP 500 disappeared after replacing a non-ASCII API key with an ASCII key. The current implementation uses `secrets.compare_digest` on strings, which requires ASCII-only strings. This is a plausible cause, but no traceback was supplied. Robust handling of invalid/non-ASCII keys and explicit configuration validation remain pending. The GitHub token and local API key are separate credentials. Use ASCII-safe randomly generated API keys and keep secrets outside version control.
+An initial HTTP 500 disappeared after replacing a non-ASCII API key with an ASCII key. The current implementation uses `secrets.compare_digest` on strings, which requires ASCII-only strings. This is a plausible cause, but no traceback was supplied. Robust handling of invalid/non-ASCII keys and explicit configuration validation were subsequently delivered in I-021; local security verification remains pending. The GitHub token and local API key are separate credentials. Use ASCII-safe randomly generated API keys and keep secrets outside version control.
 
-The timestamps returned by the current API lack an explicit timezone offset. UTC-aware decoding and serialization should be reviewed before implementing timestamp-based incremental synchronization.
+The original registration response lacked an explicit timezone offset. UTC-aware decoding and serialization were subsequently implemented in I-022 and verified by a live repository list request.
 
 ---
 
@@ -1227,7 +1227,7 @@ The full local suite (`uv run pytest`) reported **29 passed in 20.35s**, with no
 
 ### I-020 — Repository Listing and Bounded Pagination
 
-**Status:** Implementation delivered; local test result not yet reported.
+**Status:** Implemented; live default-page request returned HTTP 200 on 2026-12-06 with one stored repository, total=1, offset=0, limit=20. Full local regression and other pagination cases remain unconfirmed.
 
 `GET /repositories` is public and read-only, with `offset=0` (minimum 0), `limit=20` (range 1–100), and a response containing `items`, `total`, `offset`, and `limit`. Reusable `Page[T]` and `PageResponse[T]` separate application and API representations. MongoDB sorts by unique indexed `full_name` ascending and uses skip/limit plus count_documents. No GitHub call is needed.
 
@@ -1240,6 +1240,34 @@ Pagination is independent of UI: it bounds response size and resource use. It is
 **Status:** Code delivered; local verification pending.
 
 Use FastAPI `APIKeyHeader` for the existing X-API-Key contract and OpenAPI security declaration. Missing or invalid supplied keys return 401; missing, empty, non-ASCII or non-visible-ASCII configured keys return 503. Reject non-ASCII supplied keys before constant-time comparison. Read routes stay public. Use shared repository-name parsing at the registration request boundary and GitHub client boundary, rejecting malformed paths, traversal segments, whitespace and URL metacharacters. Invalid POST names return 422. This is a conservative syntax check, not a complete GitHub naming rules implementation. No secrets are included in responses.
+
+---
+
+### I-022 — UTC-aware Timestamp Handling
+
+**Status:** Implemented; live API serialization verified on 2026-12-06. Full local automated regression result pending.
+
+Use timezone-aware UTC datetime objects throughout the domain and persistence boundaries. Configure `AsyncMongoClient` in `MongoDatabase` with `tz_aware=True` so BSON dates are decoded as aware datetimes. MongoDB already stores BSON dates in UTC; no migration is required for the existing BSON Date fields.
+
+Add `domain/timestamps.py` with `normalize_utc(value: datetime) -> datetime`. Reject naive datetimes and normalize aware values using `astimezone(UTC)` rather than assuming an unknown timezone. The frozen `GitHubRepository` dataclass normalizes all four optional timestamp fields in `__post_init__`: `github_created_at`, `github_updated_at`, `created_at`, and `updated_at`.
+
+The API serializes UTC timestamps with the ISO 8601 `Z` suffix. MongoDB stores millisecond precision, whereas Python datetime supports microseconds; the round-trip test accounts for this difference. This policy will also be used for future PR/issue timestamps and incremental synchronization checkpoints.
+
+Updated files:
+
+```text
+src/github_analytics/domain/timestamps.py
+src/github_analytics/domain/repository.py
+src/github_analytics/infrastructure/mongodb/client.py
+tests/integration/mongodb/conftest.py
+tests/integration/mongodb/test_repository_repository.py
+tests/unit/test_timestamps.py
+tests/unit/test_timestamp_serialization.py
+```
+
+The MongoDB integration fixture uses the application `MongoDatabase` configuration. Added tests for normalization, naive datetime rejection, API serialization, and MongoDB round-trip precision. A targeted preparation-environment run reported 24 passing tests; the full MongoDB suite was not run there.
+
+The user confirmed HTTP 200 for `GET /repositories` with `fastapi/fastapi`, unchanged internal ID and audit timestamps, and all four timestamps ending in `Z`. This verifies the default list response and UTC decoding/serialization against existing persisted data, not all pagination boundaries or security failure cases.
 
 ---
 
@@ -3210,8 +3238,9 @@ docs/architecture.md
 - ✅ Real local registration E2E and duplicate-safe upsert
 - ✅ Read endpoints by ID and full name (automated tests passed)
 - ⬜ Manual read endpoint smoke checks
-- 🟡 Repository listing and pagination (implementation delivered; local regression test pending)
-- ⬜ API security and input validation hardening
+- 🟡 Repository listing and pagination (live default page verified; full regression pending)
+- 🟡 API security and input validation hardening (delivered; local verification pending)
+- 🟡 UTC-aware timestamps (live serialization verified; full regression pending)
 
 ---
 
@@ -3481,11 +3510,11 @@ The purpose of this document is to prevent loss of project context between conve
 
 ## 15. Next Action
 
-### NEXT: Verify pagination and API hardening, then normalize UTC timestamps
+### NEXT: Implement GitHub Link-header pagination
 
-Apply the pagination patch and API hardening patch in that order. Run `uv run pytest` locally. Verify Swagger Authorize uses X-API-Key, public GET requests do not need a key, invalid registration names return 422, and missing/invalid keys return 401 (misconfigured server key returns 503). Verify list pagination manually. Last confirmed suite was 29 tests; no newer successful run has been reported.
+Before adding the next slice, run `uv run pytest` locally and check outstanding security/input validation cases, including Swagger Authorize, missing/invalid keys, invalid configured keys, malformed repository names, and public GET access. Last confirmed full suite remains 29 tests; the live default repository list and UTC serialization have since been verified. Manual individual GET smoke checks and pagination boundary checks remain unconfirmed.
 
-After verification, review timezone-aware UTC timestamps in MongoDB mapping and API serialization. Then implement GitHub Link pagination, bounded retries/rate limits, and PR/issue synchronization. Manual GET smoke checks remain unconfirmed.
+Implement reusable GitHub REST pagination following the API's `Link` header `rel="next"` URL. Keep upstream ingestion pagination separate from the application's offset-based repository listing. Preserve authentication and version headers, bound resource consumption, and test single-page, multi-page, empty-page and failure behavior with HTTPX MockTransport. Treat page links as transient execution state, not durable checkpoints. Continue with bounded retries and rate-limit handling, then sync state/checkpoints and PR/issue synchronization. Do not start synchronization until the pagination and retry foundations are ready.
 
 ---
 
@@ -3545,8 +3574,9 @@ After verification, review timezone-aware UTC timestamps in MongoDB mapping and 
 | I-017 | Add RepositoryService and protected POST /repositories with centralized exception mapping and tests | ✅ Implemented |
 | I-018 | Implement repository persistence and verify real duplicate-safe registration against GitHub and MongoDB | ✅ Implemented |
 | I-019 | Add read-only repository lookup endpoints and validate the full automated suite | ✅ Implemented |
-| I-020 | Add bounded offset pagination and reusable page models | 🟡 Delivered; local tests pending |
+| I-020 | Add bounded offset pagination and reusable page models | 🟡 Live default page verified; full regression pending |
 | I-021 | Harden API key handling and repository registration input | 🟡 Delivered; local tests pending |
+| I-022 | Normalize aware timestamps to UTC and decode MongoDB dates as aware datetimes | 🟡 Live serialization verified; full regression pending |
 
 ---
 
@@ -3869,6 +3899,18 @@ After verification, review timezone-aware UTC timestamps in MongoDB mapping and 
 - API key handling now uses an explicit OpenAPI security scheme and guards against the previously observed non-ASCII comparison failure.
 - Shared repository name validation added; regression tests supplied for security and invalid input.
 - Local full-suite results for these two patches remain pending. Syntax checks of the hardening patch passed; full execution unavailable in the preparation environment.
+
+---
+
+### 2026-12-06 — UTC timestamp implementation and live list verification
+
+- Configured MongoDB client with `tz_aware=True` and introduced strict UTC normalization in the repository domain model.
+- Added timestamp unit, serialization and MongoDB round-trip tests; 24 targeted tests reported passing in the preparation environment. Full local suite result has not been reported.
+- User confirmed HTTP 200 from `GET /repositories`: one item (`fastapi/fastapi`), `total=1`, `offset=0`, `limit=20`.
+- All four timestamp fields now have explicit UTC suffixes: `github_created_at=2018-12-08T08:21:47Z`, `github_updated_at=2026-11-17T23:15:51Z`, `created_at=2026-11-17T23:08:28.965000Z`, `updated_at=2026-11-17T23:18:01.055000Z`.
+- Existing stored repository ID and timestamp values were preserved; no database migration required for existing BSON dates.
+- Default list pagination and UTC serialization verified manually. Other pagination cases, API hardening checks and the complete local regression suite remain pending confirmation.
+- Next development task: GitHub Link-header pagination, followed by bounded retries and rate-limit handling.
 
 ---
 

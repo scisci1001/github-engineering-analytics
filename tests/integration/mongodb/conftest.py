@@ -3,10 +3,11 @@ from collections.abc import AsyncIterator, Iterator
 from uuid import uuid4
 
 import pytest
-from pymongo import AsyncMongoClient
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import PyMongoError
 from testcontainers.community.mongodb import MongoDbContainer
+
+from github_analytics.infrastructure.mongodb.client import MongoDatabase
 
 
 @pytest.fixture(scope="module")
@@ -18,7 +19,7 @@ def mongo_container() -> Iterator[MongoDbContainer]:
 
 
 async def wait_until_mongodb_is_ready(
-    client: AsyncMongoClient[dict[str, object]],
+    mongo: MongoDatabase,
     attempts: int = 40,
     delay_seconds: float = 0.25,
 ) -> None:
@@ -26,7 +27,7 @@ async def wait_until_mongodb_is_ready(
 
     for _ in range(attempts):
         try:
-            await client.admin.command("ping")
+            await mongo.ping()
             return
         except PyMongoError as exc:
             last_error = exc
@@ -39,18 +40,18 @@ async def wait_until_mongodb_is_ready(
 async def mongo_database(
     mongo_container: MongoDbContainer,
 ) -> AsyncIterator[AsyncDatabase[dict[str, object]]]:
-    client: AsyncMongoClient[dict[str, object]] = AsyncMongoClient(
-        mongo_container.get_connection_url(),
-        serverSelectionTimeoutMS=1000,
+    database_name = f"github_analytics_test_{uuid4().hex}"
+    mongo = MongoDatabase(
+        uri=mongo_container.get_connection_url(),
+        database_name=database_name,
+        server_selection_timeout_ms=1000,
     )
 
-    await wait_until_mongodb_is_ready(client)
-
-    database_name = f"github_analytics_test_{uuid4().hex}"
-    database = client[database_name]
-
     try:
-        yield database
+        await wait_until_mongodb_is_ready(mongo)
+        try:
+            yield mongo.database
+        finally:
+            await mongo.database.client.drop_database(database_name)
     finally:
-        await client.drop_database(database_name)
-        await client.close()
+        await mongo.close()

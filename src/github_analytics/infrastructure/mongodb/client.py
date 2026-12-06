@@ -18,6 +18,7 @@ class MongoDatabase:
         self._client: AsyncMongoClient[dict[str, object]] = AsyncMongoClient(
             uri,
             serverSelectionTimeoutMS=server_selection_timeout_ms,
+            tz_aware=True,
         )
         self.database: AsyncDatabase[dict[str, object]] = self._client[database_name]
 

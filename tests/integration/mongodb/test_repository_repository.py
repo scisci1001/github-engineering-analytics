@@ -1,3 +1,5 @@
+from datetime import UTC, datetime, timedelta, timezone
+
 from pymongo.asynchronous.database import AsyncDatabase
 
 from github_analytics.domain.repository import GitHubRepository
@@ -124,3 +126,33 @@ async def test_list_page_is_sorted_and_bounded(
     assert first.total == second.total == beyond.total == 3
     assert (second.offset, second.limit) == (2, 2)
     assert await store.list_page(offset=0, limit=2) == first
+
+
+async def test_repository_timestamps_round_trip_as_utc(
+    mongo_database: AsyncDatabase[dict[str, object]],
+) -> None:
+    await initialize_database(mongo_database)
+    store = MongoRepositoryRepository(mongo_database["repositories"])
+    source_time = datetime(2026, 12, 6, 13, 30, 0, 123456, tzinfo=timezone(timedelta(hours=1)))
+    expected = datetime(2026, 12, 6, 12, 30, 0, 123000, tzinfo=UTC)
+    saved = await store.upsert(GitHubRepository(
+        id=None, github_id=987, owner="example", name="utc-test",
+        full_name="example/utc-test", default_branch="main",
+        html_url="https://github.com/example/utc-test",
+        github_created_at=source_time, github_updated_at=source_time,
+    ))
+    assert saved.github_created_at == expected
+    assert saved.github_updated_at == expected
+    assert saved.created_at is not None
+    assert saved.updated_at is not None
+    assert saved.created_at.utcoffset() == timedelta(0)
+    assert saved.updated_at.utcoffset() == timedelta(0)
+    assert saved.id is not None
+    assert await store.find_by_id(saved.id) == saved
+    assert (await store.list_page(offset=0, limit=20)).items == [saved]
+    raw = await mongo_database["repositories"].find_one({"github_id": 987})
+    assert raw is not None
+    for field in ("github_created_at", "github_updated_at", "created_at", "updated_at"):
+        value = raw[field]
+        assert isinstance(value, datetime)
+        assert value.utcoffset() == timedelta(0)
