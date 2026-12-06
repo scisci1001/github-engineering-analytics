@@ -97,3 +97,30 @@ async def test_find_by_id_returns_none_for_invalid_object_id(
     repository_store = MongoRepositoryRepository(mongo_database["repositories"])
 
     assert await repository_store.find_by_id("invalid") is None
+
+
+async def test_list_page_is_sorted_and_bounded(
+    mongo_database: AsyncDatabase[dict[str, object]],
+) -> None:
+    await initialize_database(mongo_database)
+    store = MongoRepositoryRepository(mongo_database["repositories"])
+    empty = await store.list_page(offset=0, limit=2)
+    assert empty.items == []
+    assert empty.total == 0
+
+    for github_id, name in enumerate(["zeta", "alpha", "beta"], start=1):
+        await store.upsert(GitHubRepository(
+            id=None, github_id=github_id, owner="example", name=name,
+            full_name=f"example/{name}", default_branch="main",
+            html_url=f"https://github.com/example/{name}",
+        ))
+
+    first = await store.list_page(offset=0, limit=2)
+    second = await store.list_page(offset=2, limit=2)
+    beyond = await store.list_page(offset=3, limit=2)
+    assert [item.name for item in first.items] == ["alpha", "beta"]
+    assert [item.name for item in second.items] == ["zeta"]
+    assert beyond.items == []
+    assert first.total == second.total == beyond.total == 3
+    assert (second.offset, second.limit) == (2, 2)
+    assert await store.list_page(offset=0, limit=2) == first

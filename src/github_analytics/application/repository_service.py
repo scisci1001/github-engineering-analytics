@@ -1,4 +1,5 @@
 from github_analytics.application.github_repository_client import GitHubRepositoryClient
+from github_analytics.application.pagination import Page
 from github_analytics.application.repository_repository import RepositoryRepository
 from github_analytics.domain.errors import RepositoryNotFoundError
 from github_analytics.domain.repository import GitHubRepository
@@ -28,3 +29,6 @@ class RepositoryService:
         if repository is None:
             raise RepositoryNotFoundError(full_name)
         return repository
+
+    async def list_repositories(self, *, offset: int, limit: int) -> Page[GitHubRepository]:
+        return await self._repository_repository.list_page(offset=offset, limit=limit)

@@ -39,9 +39,9 @@ A key design goal is to use MongoDB where its document-oriented model provides a
 
 **Overall status:** 🟡 In progress
 
-**Current milestone:** Repository registration and read endpoints implemented; real registration E2E verified; full automated suite green (29 tests).
+**Current milestone:** Repository listing and API hardening code delivered; local regression verification pending. Last confirmed suite: 29 tests passed; registration E2E verified.
 
-**Next step:** Implement repository listing with bounded offset-based pagination.
+**Next step:** Verify repository pagination and API hardening locally; then review UTC timestamps.
 
 ---
 
@@ -1222,6 +1222,24 @@ tests/unit/services/test_repository_service.py
 ```
 
 The full local suite (`uv run pytest`) reported **29 passed in 20.35s**, with no warnings shown. Manual live requests to the two new GET endpoints have not yet been explicitly confirmed.
+
+---
+
+### I-020 — Repository Listing and Bounded Pagination
+
+**Status:** Implementation delivered; local test result not yet reported.
+
+`GET /repositories` is public and read-only, with `offset=0` (minimum 0), `limit=20` (range 1–100), and a response containing `items`, `total`, `offset`, and `limit`. Reusable `Page[T]` and `PageResponse[T]` separate application and API representations. MongoDB sorts by unique indexed `full_name` ascending and uses skip/limit plus count_documents. No GitHub call is needed.
+
+Pagination is independent of UI: it bounds response size and resource use. It is not strictly necessary for the small repositories collection, but is retained as a simple portfolio example. Do not require pagination or exact totals for every endpoint; evaluate cursor pagination for larger collections and whether raw PR/issue listing is needed at all. Count and page retrieval are separate operations, not a consistent snapshot; large offsets are expensive.
+
+---
+
+### I-021 — API Key and Repository Input Hardening
+
+**Status:** Code delivered; local verification pending.
+
+Use FastAPI `APIKeyHeader` for the existing X-API-Key contract and OpenAPI security declaration. Missing or invalid supplied keys return 401; missing, empty, non-ASCII or non-visible-ASCII configured keys return 503. Reject non-ASCII supplied keys before constant-time comparison. Read routes stay public. Use shared repository-name parsing at the registration request boundary and GitHub client boundary, rejecting malformed paths, traversal segments, whitespace and URL metacharacters. Invalid POST names return 422. This is a conservative syntax check, not a complete GitHub naming rules implementation. No secrets are included in responses.
 
 ---
 
@@ -3192,7 +3210,7 @@ docs/architecture.md
 - ✅ Real local registration E2E and duplicate-safe upsert
 - ✅ Read endpoints by ID and full name (automated tests passed)
 - ⬜ Manual read endpoint smoke checks
-- ⬜ Repository listing and pagination
+- 🟡 Repository listing and pagination (implementation delivered; local regression test pending)
 - ⬜ API security and input validation hardening
 
 ---
@@ -3463,28 +3481,11 @@ The purpose of this document is to prevent loss of project context between conve
 
 ## 15. Next Action
 
-### NEXT: Implement repository list endpoint with pagination
+### NEXT: Verify pagination and API hardening, then normalize UTC timestamps
 
-Repository registration has been verified against real GitHub and local MongoDB. Both read endpoints are implemented and the full automated suite passes.
+Apply the pagination patch and API hardening patch in that order. Run `uv run pytest` locally. Verify Swagger Authorize uses X-API-Key, public GET requests do not need a key, invalid registration names return 422, and missing/invalid keys return 401 (misconfigured server key returns 503). Verify list pagination manually. Last confirmed suite was 29 tests; no newer successful run has been reported.
 
-Proposed next API contract:
-
-```text
-GET /repositories?offset=0&limit=20
-```
-
-- Use bounded offset-based pagination for the small repository collection.
-- Validate non-negative offset and positive, capped limit.
-- Use deterministic ordering with a unique tie-breaker where needed.
-- Include total matching repository count and pagination metadata in a reusable response model.
-- Extend the persistence protocol, MongoDB implementation, service, and thin API route.
-- Keep the endpoint read-only, without API-key requirement or GitHub calls.
-- Test empty results, page boundaries, stable ordering, invalid parameters, and total count.
-- Run the entire suite with `uv run pytest`.
-
-The precise sort order, maximum limit, and response fields are to be finalized during implementation. Cursor-based pagination may be more appropriate for larger PR and issue collections.
-
-Subsequent milestones: API security/input validation hardening, UTC timestamp review, GitHub pagination and retry/backoff, then pull request and issue synchronization. Manual GET smoke checks remain useful but are not yet reported as completed.
+After verification, review timezone-aware UTC timestamps in MongoDB mapping and API serialization. Then implement GitHub Link pagination, bounded retries/rate limits, and PR/issue synchronization. Manual GET smoke checks remain unconfirmed.
 
 ---
 
@@ -3544,6 +3545,8 @@ Subsequent milestones: API security/input validation hardening, UTC timestamp re
 | I-017 | Add RepositoryService and protected POST /repositories with centralized exception mapping and tests | ✅ Implemented |
 | I-018 | Implement repository persistence and verify real duplicate-safe registration against GitHub and MongoDB | ✅ Implemented |
 | I-019 | Add read-only repository lookup endpoints and validate the full automated suite | ✅ Implemented |
+| I-020 | Add bounded offset pagination and reusable page models | 🟡 Delivered; local tests pending |
+| I-021 | Harden API key handling and repository registration input | 🟡 Delivered; local tests pending |
 
 ---
 
@@ -3857,6 +3860,15 @@ Subsequent milestones: API security/input validation hardening, UTC timestamp re
 - User ran `uv run pytest` locally: 29 passed in 20.35s; no warnings shown.
 - Manual live GET smoke checks have not been explicitly reported.
 - Next task: repository list endpoint with pagination.
+
+---
+
+### 2026-12-06 — Repository pagination and API hardening delivered
+
+- Pagination patch delivered; discussed why bounded pagination is useful even without a UI and why it should not be mandatory everywhere.
+- API key handling now uses an explicit OpenAPI security scheme and guards against the previously observed non-ASCII comparison failure.
+- Shared repository name validation added; regression tests supplied for security and invalid input.
+- Local full-suite results for these two patches remain pending. Syntax checks of the hardening patch passed; full execution unavailable in the preparation environment.
 
 ---
 

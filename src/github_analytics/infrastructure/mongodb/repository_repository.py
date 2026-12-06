@@ -1,6 +1,7 @@
 from pymongo import ReturnDocument
 from pymongo.asynchronous.collection import AsyncCollection
 
+from github_analytics.application.pagination import Page
 from github_analytics.application.repository_repository import RepositoryRepository
 from github_analytics.domain.repository import GitHubRepository
 from github_analytics.infrastructure.mongodb.repository_mapper import (
@@ -50,3 +51,17 @@ class MongoRepositoryRepository(RepositoryRepository):
     async def find_by_full_name(self, full_name: str) -> GitHubRepository | None:
         document = await self._collection.find_one({"full_name": full_name})
         return repository_from_document(document) if document is not None else None
+
+    async def list_page(self, *, offset: int, limit: int) -> Page[GitHubRepository]:
+        if offset < 0 or not 1 <= limit <= 100:
+            raise ValueError("Invalid pagination parameters")
+
+        total = await self._collection.count_documents({})
+        cursor = self._collection.find({}).sort("full_name", 1).skip(offset).limit(limit)
+        documents = await cursor.to_list(length=limit)
+        return Page(
+            items=[repository_from_document(document) for document in documents],
+            total=total,
+            offset=offset,
+            limit=limit,
+        )

@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Generic, TypeVar
 
 from pydantic import BaseModel, Field
 
@@ -43,3 +44,13 @@ class RepositoryResponse(BaseModel):
             created_at=repository.created_at,
             updated_at=repository.updated_at,
         )
+
+
+T = TypeVar("T")
+
+
+class PageResponse(BaseModel, Generic[T]):
+    items: list[T]
+    total: int
+    offset: int
+    limit: int
