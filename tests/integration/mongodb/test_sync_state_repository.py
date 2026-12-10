@@ -59,15 +59,35 @@ async def test_concurrent_acquisition(store: MongoSyncStateRepository) -> None:
     assert await store.try_start(repository_id, PR) is None
 
 
-async def test_resources_and_repositories_are_independent(store: MongoSyncStateRepository) -> None:
+async def test_repository_exclusion_and_independent_checkpoints(store: MongoSyncStateRepository) -> None:
     repository_id = str(ObjectId())
     first = await store.try_start(repository_id, PR)
-    second = await store.try_start(repository_id, ISSUES)
+    assert first is not None
+    assert await store.try_start(repository_id, ISSUES) is None
     third = await store.try_start(str(ObjectId()), PR)
-    assert first is not None and second is not None and third is not None
+    assert third is not None
     await store.complete(first, checkpoint=CHECKPOINT, processed_count=5)
-    assert (await store.get(repository_id, ISSUES)) == second
-    assert second.checkpoint is None
+    second = await store.try_start(repository_id, ISSUES)
+    assert second is not None and second.checkpoint is None
+    assert await store.try_start(repository_id, PR) is None
+    await store.fail(second, error="failed", processed_count=0)
+    resumed = await store.try_start(repository_id, PR)
+    assert resumed is not None and resumed.checkpoint == CHECKPOINT
+
+
+async def test_concurrent_cross_resource_acquisition(store: MongoSyncStateRepository) -> None:
+    repository_id = str(ObjectId())
+    results = await asyncio.gather(*(store.try_start(repository_id, resource) for resource in [PR, ISSUES] * 4))
+    assert sum(result is not None for result in results) == 1
+
+
+async def test_recovery_releases_repository_exclusion(store: MongoSyncStateRepository) -> None:
+    repository_id = str(ObjectId())
+    run = await store.try_start(repository_id, PR)
+    assert run is not None and run.run_id is not None
+    assert await store.try_start(repository_id, ISSUES) is None
+    await store.recover_interrupted(repository_id, PR, expected_run_id=run.run_id)
+    assert await store.try_start(repository_id, ISSUES) is not None
 
 
 async def test_old_run_cannot_finish_new_run(store: MongoSyncStateRepository) -> None:

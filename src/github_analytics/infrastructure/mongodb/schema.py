@@ -118,6 +118,12 @@ COLLECTION_INDEXES: dict[str, list[IndexModel]] = {
     ],
     "sync_states": [
         IndexModel([("repository_id", ASCENDING), ("resource", ASCENDING)], unique=True, name="ux_sync_states_repository_resource"),
+        IndexModel(
+            [("repository_id", ASCENDING)],
+            unique=True,
+            partialFilterExpression={"status": "running"},
+            name="ux_sync_states_running_repository",
+        ),
     ],
 }
 

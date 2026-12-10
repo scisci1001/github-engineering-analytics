@@ -46,6 +46,10 @@ async def test_initialize_database_creates_expected_indexes(
     assert "ix_issues_repository_author" in issue_indexes
 
     assert "ux_sync_states_repository_resource" in sync_state_indexes
+    guard = sync_state_indexes["ux_sync_states_running_repository"]
+    assert guard["unique"] is True
+    assert guard["key"] == [("repository_id", 1)]
+    assert guard["partialFilterExpression"] == {"status": "running"}
 
 
 async def test_repository_github_id_is_unique(

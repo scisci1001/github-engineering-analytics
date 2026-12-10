@@ -35,13 +35,13 @@ A key design goal is to use MongoDB where its document-oriented model provides a
 
 ## 3. Current Project Status
 
-**Current phase:** Implementation — synchronization state persistence and interrupted-run recovery preparation
+**Current phase:** Implementation — interrupted-run recovery verified; repository-wide guard prepared
 
 **Overall status:** 🟡 In progress
 
-**Current milestone:** GitHub rate-limit handling, HTTP 503 Retry-After forwarding, sync state persistence and resource-level atomic acquisition verified by the full local suite: 128 passed in 34.02s on 2026-12-10 (previous rate-limit milestone: 120 passed in 25.20s).
+**Current milestone:** Explicit operator recovery verified locally: 139 passed in 50.34s on 2026-12-10. Repository-wide partial unique index patch prepared; local verification pending.
 
-**Next step:** Define and implement interrupted synchronization recovery and resolve repository-wide versus resource-level synchronization exclusion before enabling sync endpoints. Then finalize incremental checkpoint semantics and implement PR/issue ingestion.
+**Next step:** Install the repository-wide guard patch, rerun database initialization and verify the full suite. Then finalize incremental checkpoint semantics and implement PR/issue ingestion.
 
 ---
 
@@ -1331,7 +1331,25 @@ Completion and failure updates match the repository ID, resource, running status
 
 **Tests verified in the full local suite:** six MongoDB integration cases (acquire/complete, failed run preserving checkpoint, eight concurrent acquisitions with one winner, independent repository/resource keys, stale-run rejection, checkpoint regression rejection) and two API cases (HTTP 503 with and without `Retry-After`, using dependency overrides). No real GitHub request is required by these tests.
 
-**Known limitation:** process termination can leave a state permanently `running`. No lease, heartbeat, timeout-based takeover or manual recovery procedure has been implemented. Do not silently release a potentially active run. Define safe recovery and ownership semantics before enabling synchronization. Actual PR/issue persistence, checkpoint-driven ingestion, sync endpoints and end-to-end replay safety remain pending.
+**Known limitation:** process termination can leave a state permanently `running`. At I-026 no recovery was implemented; I-027 adds explicit offline operator recovery. No lease, heartbeat or timeout-based takeover exists. Do not silently release a potentially active run. Define safe recovery and ownership semantics before enabling synchronization. Actual PR/issue persistence, checkpoint-driven ingestion, sync endpoints and end-to-end replay safety remain pending.
+
+---
+
+### I-027 — Explicit Operator Recovery of Interrupted Synchronization
+
+**Status:** Implemented and verified locally: 139 passed in 50.34s on 2026-12-10.
+
+Add `recover_interrupted` to the sync state protocol and MongoDB adapter. Compare-and-set matches repository, resource, running status and expected run ID; transition to failed, clear run ID, record operator recovery error. Preserve checkpoint, previous completion, start time and processed count. No automatic timeout or lease. The CLI `python -m github_analytics.infrastructure.mongodb.recover_sync` requires repository ID, resource, run ID and `--confirm-stopped`. All sync workers must be stopped and prevented from restarting; the flag does not verify liveness. No public recovery endpoint. Run ownership is not fencing for data writes. Eleven new tests verified in full local suite.
+
+---
+
+### I-028 — Repository-wide Atomic Synchronization Guard
+
+**Status:** Patch prepared; syntax checked, local runtime verification pending.
+
+Retain D-012. Add unique partial index `ux_sync_states_running_repository` on `repository_id` with filter `status: running`. Keep the compound unique index and independent resource checkpoints. Acquire via existing atomic upsert; recognize duplicate-key conflicts on the two known indexes only. Completion, failure and explicit recovery release exclusion via status transition. Different repositories may run concurrently. This guards active resource imports, not a future multi-resource orchestration spanning gaps between imports; if such an endpoint requires continuous ownership, implement an outer guard before exposing it.
+
+Stop application/workers and rerun `uv run python -m github_analytics.infrastructure.mongodb.init_db` to create the new index. Existing conflicting running documents must be recovered offline before index creation; never silently clear them. Update schema and integration tests, including competing resources and recovery releasing exclusion. Expected full suite: 141 tests, not yet verified.
 
 ---
 
@@ -3313,7 +3331,7 @@ docs/architecture.md
 - ✅ Persist synchronization state (MongoDB integration tests passed)
 - ✅ Implement atomic resource-level acquisition and run ownership checks
 - ⬜ Resolve repository-wide exclusion required by D-012 before enabling sync endpoints
-- ⬜ Define and implement interrupted-run recovery
+- ✅ Implement explicit offline interrupted-run recovery (I-027; 139 tests passed)
 - ⬜ Implement checkpoint-based incremental import
 - ⬜ Handle interrupted synchronization with safe replay
 - ⬜ Handle partial failures
@@ -3576,17 +3594,9 @@ The purpose of this document is to prevent loss of project context between conve
 
 ## 15. Next Action
 
-### NEXT: Define interrupted synchronization recovery and guard scope
+### NEXT: Verify repository-wide guard and finalize checkpoint strategy
 
-The full local suite is green: 128 passed in 34.02s on 2026-12-10. Rate-limit handling, API Retry-After forwarding and sync state persistence are verified. No actual PR/issue ingestion or sync endpoint exists yet.
-
-1. Define safe recovery when a process exits while a sync state is `running`. Compare explicit operator recovery with a bounded lease/heartbeat design; do not assume elapsed time alone proves a run is dead.
-2. Resolve the difference between the resource-level guard implemented in I-026 and the repository-wide exclusion required by D-012. Preserve D-012 until a deliberate decision changes it.
-3. Implement and test recovery, ownership checks and the applicable synchronization exclusion before enabling sync endpoints. Ensure a recovered or stale run cannot incorrectly advance checkpoints or overwrite newer work.
-4. Finalize incremental checkpoint semantics, including equal update timestamps, import/page limits, failure replay and partial imports. Advance the durable checkpoint only after the relevant import succeeds.
-5. Implement PR domain model and persistence, GitHub retrieval and PR synchronization; then issues and analytics.
-
-Manual individual GET smoke checks and Swagger Authorize behavior remain unconfirmed, although automated regression passed. Continue to run `uv run pytest` for full regression verification.
+139 tests passed in 50.34s. Manual recovery is verified. Install I-028, stop workers, initialize the new index and run `uv run pytest` (expected 141 tests). Then define incremental checkpoint boundaries, equal timestamps, bounded imports and failure replay before PR persistence and ingestion. Do not expose sync endpoints until the applicable orchestration exclusion is verified.
 
 ---
 
@@ -3653,6 +3663,8 @@ Manual individual GET smoke checks and Swagger Authorize behavior remain unconfi
 | I-024 | Add shared bounded HTTP retry with exponential backoff and jitter | ✅ Implemented; 109 local tests passed |
 | I-025 | Handle primary/secondary GitHub rate limits with bounded server-directed waiting and Retry-After forwarding | ✅ Implemented; 120 local tests passed |
 | I-026 | Persist sync state with atomic resource-level acquisition, run ownership and checkpoint preservation; verify API Retry-After forwarding | ✅ Implemented; 128 local tests passed |
+| I-027 | Explicit offline operator recovery with run ownership | ✅ Implemented; 139 local tests passed |
+| I-028 | Repository-wide partial unique index guard | 🟡 Patch prepared; local verification pending |
 
 ---
 
@@ -4012,6 +4024,15 @@ Manual individual GET smoke checks and Swagger Authorize behavior remain unconfi
 - User confirmed full regression: 128 passed in 34.02s. No warning was reported in the supplied result summary.
 - Resource-level exclusion is verified; repository-wide exclusion under D-012 and interrupted-run recovery remain unresolved. No PR/issue data synchronization is implemented yet.
 - Next: interrupted synchronization recovery and guard scope, then incremental checkpoint strategy and ingestion.
+
+---
+
+### 2026-12-10 — Interrupted sync recovery and repository-wide exclusion
+
+- User confirmed 139 passed in 50.34s after recovery patch.
+- Manual recovery CLI and ownership CAS verified by regression; preserve checkpoint and stop all workers before recovery.
+- Prepared I-028 partial unique index patch to retain D-012; local tests and index installation pending.
+- Next: verify guard, then finalize incremental checkpoint strategy.
 
 ---
 

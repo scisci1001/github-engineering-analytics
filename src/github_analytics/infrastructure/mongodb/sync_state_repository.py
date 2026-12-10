@@ -66,11 +66,20 @@ class MongoSyncStateRepository:
                 upsert=True,
                 return_document=ReturnDocument.AFTER,
             )
-        except DuplicateKeyError:
-            # The unique repository/resource index resolves competing acquisitions.
-            if await self._collection.find_one(key) is None:
-                raise
-            return None
+        except DuplicateKeyError as exc:
+            # Both unique indexes enforce acquisition contention atomically.
+            # Do not mask unrelated duplicate-key errors.
+            details = exc.details or {}
+            pattern = details.get("keyPattern")
+            if pattern in ({"repository_id": 1}, {"repository_id": 1, "resource": 1}):
+                return None
+            message = str(details.get("errmsg", ""))
+            if any(
+                f"index: {name} dup key:" in message
+                for name in ("ux_sync_states_repository_resource", "ux_sync_states_running_repository")
+            ):
+                return None
+            raise
         if document is None:
             raise RuntimeError("Sync state acquisition returned no document")
         return _from_document(document)
