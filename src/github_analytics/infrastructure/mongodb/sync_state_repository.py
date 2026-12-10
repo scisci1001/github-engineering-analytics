@@ -92,6 +92,31 @@ class MongoSyncStateRepository:
             "last_error": error,
         })
 
+    async def recover_interrupted(
+        self, repository_id: str, resource: SyncResource, *, expected_run_id: str
+    ) -> SyncState:
+        """Mark an abandoned run failed. Caller must ensure all sync workers are stopped."""
+        if not expected_run_id:
+            raise ValueError("An expected run ID is required")
+        document = await self._collection.find_one_and_update(
+            {
+                **self._key(repository_id, resource),
+                "status": SyncStatus.RUNNING.value,
+                "run_id": expected_run_id,
+            },
+            {
+                "$set": {
+                    "status": SyncStatus.FAILED.value,
+                    "run_id": None,
+                    "last_error": "Interrupted synchronization recovered by operator",
+                },
+            },
+            return_document=ReturnDocument.AFTER,
+        )
+        if document is None:
+            raise SyncOwnershipError("No running synchronization matches the expected run ID")
+        return _from_document(document)
+
     async def _finish(self, state: SyncState, processed_count: int, changes: dict[str, object]) -> SyncState:
         if processed_count < 0:
             raise ValueError("Processed count must not be negative")
