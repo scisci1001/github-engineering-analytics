@@ -35,13 +35,13 @@ A key design goal is to use MongoDB where its document-oriented model provides a
 
 ## 3. Current Project Status
 
-**Current phase:** Implementation — checkpoint helper prepared; repository-wide guard and checkpoint regression pending
+**Current phase:** Implementation — pull request domain model delivered; persistence and bulk upsert next
 
 **Overall status:** 🟡 In progress
 
-**Current milestone:** Last confirmed full local suite: 139 passed in 50.34s on 2026-12-10. Repository-wide guard (I-028) and incremental checkpoint helper (I-029) delivered; 12 targeted checkpoint unit tests reported passing, full local regression pending.
+**Current milestone:** Last confirmed full local suite: 153 passed in 46.18s on 2026-12-10, verifying I-028 and I-029 in regression. Pull request domain model (I-030) delivered; 16 targeted unit tests reported passing in 0.06s. Full local regression after I-030 remains pending.
 
-**Next step:** Verify I-028 index initialization and the full suite including I-029 (expected 153 tests). Then implement the pull request domain model and persistence, followed by checkpoint-driven ingestion.
+**Next step:** Verify the full local suite including I-030 (expected 169 tests), then implement pull request persistence, explicit BSON mapping and bounded bulk upserts. Verify the I-028 index on the actual development database if not already initialized.
 
 ---
 
@@ -1345,17 +1345,17 @@ Add `recover_interrupted` to the sync state protocol and MongoDB adapter. Compar
 
 ### I-028 — Repository-wide Atomic Synchronization Guard
 
-**Status:** Patch prepared; syntax checked, local runtime verification pending.
+**Status:** Implemented; full local regression verified: 153 passed in 46.18s on 2026-12-10 (including I-029). Index installation on the persistent development database is not separately confirmed.
 
 Retain D-012. Add unique partial index `ux_sync_states_running_repository` on `repository_id` with filter `status: running`. Keep the compound unique index and independent resource checkpoints. Acquire via existing atomic upsert; recognize duplicate-key conflicts on the two known indexes only. Completion, failure and explicit recovery release exclusion via status transition. Different repositories may run concurrently. This guards active resource imports, not a future multi-resource orchestration spanning gaps between imports; if such an endpoint requires continuous ownership, implement an outer guard before exposing it.
 
-Stop application/workers and rerun `uv run python -m github_analytics.infrastructure.mongodb.init_db` to create the new index. Existing conflicting running documents must be recovered offline before index creation; never silently clear them. Update schema and integration tests, including competing resources and recovery releasing exclusion. Expected full suite: 141 tests, not yet verified.
+Stop application/workers and rerun `uv run python -m github_analytics.infrastructure.mongodb.init_db` to create the new index. Existing conflicting running documents must be recovered offline before index creation; never silently clear them. Update schema and integration tests, including competing resources and recovery releasing exclusion. The intermediate 141-test suite was not separately reported; subsequent 153-test regression passed.
 
 ---
 
 ### I-029 — Incremental Synchronization Checkpoint Strategy
 
-**Status:** Implemented as an independent application helper; 12 targeted unit tests reported passing. Full local regression pending.
+**Status:** Implemented as an independent application helper; 12 targeted unit tests reported passing. Full local regression verified: 153 passed in 46.18s on 2026-12-10. Actual ingestion integration remains pending.
 
 Add `application/checkpoint.py` (`IncrementalCheckpoint`, `SyncBudgetExceededError`) and `tests/unit/test_checkpoint.py`. No new dependencies, schema or index changes. Retain D-013 and independent nullable UTC update-time checkpoints per resource.
 
@@ -1366,6 +1366,34 @@ Add `application/checkpoint.py` (`IncrementalCheckpoint`, `SyncBudgetExceededErr
 - The positive `max_records` budget applies to acknowledged records; encountering another eligible record after the budget raises `SyncBudgetExceededError`. Reaching an older boundary or normal exhaustion exactly at the budget is allowed. Do not advance the durable checkpoint on a budget or pagination error. The sync service must call the failure transition and preserve the previous checkpoint; acknowledged writes may remain and must be replay-safe.
 
 **Known limitations / open work:** An initial repository larger than the configured budget (initial target approximately 500 records per resource) cannot finish under a fixed budget; repeated attempts alone do not backfill older records. Choose an explicit historical backfill or time-window strategy before claiming complete coverage of large repositories. GitHub REST pagination is not a stable snapshot; concurrent updates can shift records across pages and descending-order validation cannot detect every omission. Equal-timestamp replay is not a complete guarantee against such omissions. Investigate overlap/reconciliation when implementing ingestion. The helper is not yet wired to actual GitHub resource retrieval, bulk persistence or sync state completion; no end-to-end checkpoint advancement is verified. For bulk writes, acknowledge only confirmed durable aggregate writes and do not publish a checkpoint after partial failure.
+
+---
+
+### I-030 — Pull Request Domain Model with Embedded Commits and Reviews
+
+**Status:** Implemented; 16 targeted unit tests reported passing in 0.06s. Full local regression after this patch is pending (expected 169 tests). The preceding I-028/I-029 baseline is confirmed at 153 passed.
+
+**Files added:**
+
+```text
+src/github_analytics/domain/pull_request.py
+tests/unit/test_pull_request.py
+```
+
+Implement the PR aggregate in accordance with D-007 and D-008, without dependencies on PyMongo, BSON, HTTPX or FastAPI. No new dependency, index or schema migration is introduced by this domain-only slice.
+
+- `PullRequest` contains `id: str | None`, `repository_id: str`, GitHub numeric ID, PR number, title, author, state, draft flag, creation/update timestamps, nullable closure/merge timestamps, nullable additions/deletions/changed_files and base branch, plus embedded commits and reviews.
+- `GitHubUser` has nullable GitHub ID and login. `CommitAuthor` additionally has a nullable name, supporting commits without a linked GitHub account. No email is stored.
+- `PullRequestCommit` contains SHA, `CommitAuthor` and `committed_at`. `PullRequestReview` contains numeric GitHub ID, `GitHubUser` reviewer, string state and nullable `submitted_at`.
+- `PullRequestState` is a `StrEnum` with `open` and `closed`. `is_merged` is derived from the presence of `merged_at`; do not store a redundant merged status. Review state remains a string for forward compatibility.
+- All five dataclasses (`GitHubUser`, `CommitAuthor`, `PullRequestCommit`, `PullRequestReview`, `PullRequest`) are frozen and slotted. Child sequences are copied into tuples in `PullRequest.__post_init__` to prevent retained mutable lists.
+- All non-null timestamps are normalized using the existing `normalize_utc()` helper; naive timestamps are rejected. Zero size metrics remain distinct from unknown (`None`); negative size metrics are rejected.
+
+The model supplies the data required for PR lead time, time to first review, PR size statistics, PR size versus review time, contributor activity and the PR component of repository activity trends. Actual analytics calculations remain pending.
+
+**Verification:** Tests cover defaults, derived merge state, timestamp normalization/rejection, embedded commit/review data, nullable identities and review submission times, immutability and size metric validation. Full local tests, Ruff and mypy results for this slice have not been reported. The domain model does not itself enforce every possible cross-field state invariant; MongoDB schema compatibility and actual aggregate persistence still require integration testing.
+
+**Next:** Define the application persistence protocol, map string IDs to BSON ObjectId and tuples to embedded arrays, and implement bounded idempotent `bulk_write()` with `UpdateOne(..., upsert=True)` using the existing unique `(repository_id, number)` index. Preserve complete embedded aggregates and ensure partial write failures cannot advance the checkpoint. Explicitly define acknowledgement semantics for bulk writes; the current checkpoint helper stages one record at a time. Test mapping, replay, identity preservation, nullable fields, UTC round trips and failure paths before adding GitHub PR/review/commit retrieval and orchestration. Keep existing bounded initial-import and mutable pagination limitations open.
 
 ---
 
@@ -3318,6 +3346,7 @@ docs/architecture.md
 ### Phase 4 — Persistence
 
 - ✅ Implement repository persistence
+- 🟡 Implement pull request domain model (I-030 delivered; 16 targeted tests reported passing; full local regression pending)
 - ⬜ Implement pull request persistence
 - ⬜ Implement embedded review persistence in pull requests
 - ⬜ Implement embedded commit persistence in pull requests
@@ -3346,9 +3375,9 @@ docs/architecture.md
 - ⬜ Implement initial import
 - ✅ Persist synchronization state (MongoDB integration tests passed)
 - ✅ Implement atomic resource-level acquisition and run ownership checks
-- 🟡 Verify repository-wide exclusion required by D-012 (I-028 patch delivered; index initialization and local regression pending)
+- ✅ Verify repository-wide exclusion required by D-012 (I-028 integration regression passed in 153-test suite; persistent development DB index installation not separately confirmed)
 - ✅ Implement explicit offline interrupted-run recovery (I-027; 139 tests passed)
-- 🟡 Implement checkpoint-based incremental import (I-029 helper delivered; local regression and service integration pending)
+- 🟡 Implement checkpoint-based incremental import (I-029 helper verified in 153-test suite; service integration pending)
 - ⬜ Handle interrupted synchronization with safe replay
 - ⬜ Handle partial failures
 - ⬜ Add synchronization status endpoint
@@ -3610,11 +3639,13 @@ The purpose of this document is to prevent loss of project context between conve
 
 ## 15. Next Action
 
-### NEXT: Verify guard and checkpoint helper, then implement pull request domain model
+### NEXT: Pull request persistence and bulk upsert
 
-Last confirmed full local suite: 139 passed in 50.34s. Ensure I-028 and I-029 patches are installed. With all workers stopped, rerun `uv run python -m github_analytics.infrastructure.mongodb.init_db` if the new index has not yet been installed. Run `uv run pytest`; expected 153 tests (141 after guard + 12 checkpoint cases), not yet confirmed.
+Last confirmed full local suite: 153 passed in 46.18s on 2026-12-10. I-028 and I-029 are verified by regression. If not already done, stop workers and run `uv run python -m github_analytics.infrastructure.mongodb.init_db` to install the repository-wide partial unique index on the persistent development database.
 
-Then define pull request domain model with embedded review and commit data per D-007/D-008, UTC timestamps, and explicit mapping. Implement PR persistence and bulk upserts with integration tests before orchestration. Integrate the checkpoint helper with durable writes, error transitions and pagination completion. Resolve bounded historical import and mutable pagination limitations before claiming full coverage. Do not expose synchronization endpoints until the applicable concurrency guard is verified.
+I-030 domain patch is delivered; 16 targeted unit tests reported passing. Run `uv run pytest` locally (expected 169 tests; not yet confirmed).
+
+Implement the pull request persistence protocol, explicit BSON mapper and bounded bulk upserts by `(repository_id, number)` with complete embedded reviews and commits. Add mapper and real MongoDB integration tests, including repeat imports, nullable values, UTC round trips and partial failure handling. Define the relationship between bulk-write acknowledgement and the single-record checkpoint helper before integrating ingestion. Then implement GitHub pull request, review and commit retrieval and checkpoint-driven orchestration. Resolve bounded historical import and mutable pagination limitations before claiming full coverage. Do not expose synchronization endpoints until the applicable concurrency guard is installed and verified.
 
 ---
 
@@ -3682,8 +3713,9 @@ Then define pull request domain model with embedded review and commit data per D
 | I-025 | Handle primary/secondary GitHub rate limits with bounded server-directed waiting and Retry-After forwarding | ✅ Implemented; 120 local tests passed |
 | I-026 | Persist sync state with atomic resource-level acquisition, run ownership and checkpoint preservation; verify API Retry-After forwarding | ✅ Implemented; 128 local tests passed |
 | I-027 | Explicit offline operator recovery with run ownership | ✅ Implemented; 139 local tests passed |
-| I-028 | Repository-wide partial unique index guard | 🟡 Patch prepared; local verification pending |
-| I-029 | Incremental checkpoint helper with inclusive replay, acknowledged writes and bounded scan | 🟡 Implemented; 12 targeted tests reported passing; full local verification pending |
+| I-028 | Repository-wide partial unique index guard | ✅ Regression verified; 153 local tests passed; persistent DB index installation not separately confirmed |
+| I-029 | Incremental checkpoint helper with inclusive replay, acknowledged writes and bounded scan | ✅ Helper verified; 153 local tests passed; ingestion integration pending |
+| I-030 | Immutable pull request domain aggregate with embedded commits and reviews | 🟡 Implemented; 16 targeted tests reported passing; full local regression pending |
 
 ---
 
@@ -4062,6 +4094,16 @@ Then define pull request domain model with embedded review and commit data per D
 - Twelve targeted unit tests reported passing in 0.05s. Full local suite has not been confirmed since 139 passed; expected 153 after I-028 and I-029. I-028 index installation remains unconfirmed.
 - Documented fixed-budget initial-import limitation and mutable GitHub pagination risk; full ingestion and replay integration remain pending.
 - Next: verify both patches locally, then implement pull request domain model and persistence.
+
+---
+
+### 2026-12-10 — Pull request domain model and checkpoint regression verification
+
+- User confirmed full local regression after I-028 and I-029: 153 passed in 46.18s. Installation of the partial unique index on the persistent development database was not separately reported.
+- Delivered I-030 in `domain/pull_request.py` and `tests/unit/test_pull_request.py`.
+- Implemented frozen/slotted PR aggregate and embedded user, author, commit and review dataclasses; immutable child tuples; UTC normalization; nullable timestamps, user identities and size metrics; derived merge status.
+- Sixteen targeted unit tests reported passing in 0.06s. Expected full local suite: 169 tests; not yet confirmed. No new dependencies or database migrations in this slice.
+- Next: pull request persistence and bounded bulk upsert, with explicit acknowledgement semantics before integration with checkpoint-driven ingestion.
 
 ---
 
