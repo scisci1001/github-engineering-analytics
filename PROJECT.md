@@ -35,13 +35,13 @@ A key design goal is to use MongoDB where its document-oriented model provides a
 
 ## 3. Current Project Status
 
-**Current phase:** Implementation — pull request domain model delivered; persistence and bulk upsert next
+**Current phase:** Implementation — pull request domain and bulk persistence delivered; GitHub PR snapshot retrieval next
 
 **Overall status:** 🟡 In progress
 
-**Current milestone:** Last confirmed full local suite: 153 passed in 46.18s on 2026-12-10, verifying I-028 and I-029 in regression. Pull request domain model (I-030) delivered; 16 targeted unit tests reported passing in 0.06s. Full local regression after I-030 remains pending.
+**Current milestone:** Last confirmed full local suite: 153 passed in 46.18s on 2026-12-10, verifying I-028 and I-029 in regression. Pull request domain model (I-030) delivered; 16 targeted unit tests reported passing in 0.06s. I-031 bulk persistence delivered with eight integration tests; full local regression after I-030/I-031 remains pending (expected 177 tests).
 
-**Next step:** Verify the full local suite including I-030 (expected 169 tests), then implement pull request persistence, explicit BSON mapping and bounded bulk upserts. Verify the I-028 index on the actual development database if not already initialized.
+**Next step:** Verify the full local suite including I-030 and I-031 (expected 177 tests), then implement GitHub pull request, review and commit retrieval. Verify the I-028 index on the actual development database if not already initialized.
 
 ---
 
@@ -1394,6 +1394,34 @@ The model supplies the data required for PR lead time, time to first review, PR 
 **Verification:** Tests cover defaults, derived merge state, timestamp normalization/rejection, embedded commit/review data, nullable identities and review submission times, immutability and size metric validation. Full local tests, Ruff and mypy results for this slice have not been reported. The domain model does not itself enforce every possible cross-field state invariant; MongoDB schema compatibility and actual aggregate persistence still require integration testing.
 
 **Next:** Define the application persistence protocol, map string IDs to BSON ObjectId and tuples to embedded arrays, and implement bounded idempotent `bulk_write()` with `UpdateOne(..., upsert=True)` using the existing unique `(repository_id, number)` index. Preserve complete embedded aggregates and ensure partial write failures cannot advance the checkpoint. Explicitly define acknowledgement semantics for bulk writes; the current checkpoint helper stages one record at a time. Test mapping, replay, identity preservation, nullable fields, UTC round trips and failure paths before adding GitHub PR/review/commit retrieval and orchestration. Keep existing bounded initial-import and mutable pagination limitations open.
+
+---
+
+### I-031 — Pull Request Persistence and Bounded Bulk Upsert
+
+**Status:** Implemented and delivered; syntax checked. Eight new MongoDB integration tests are included, but runtime results have not been reported. Expected full local suite: 177 tests (153 confirmed baseline + 16 I-030 + 8 I-031).
+
+**Files added:**
+
+```text
+src/github_analytics/application/pull_request_repository.py
+src/github_analytics/infrastructure/mongodb/pull_request_mapper.py
+src/github_analytics/infrastructure/mongodb/pull_request_repository.py
+tests/integration/mongodb/test_pull_request_repository.py
+```
+
+- Define `PullRequestRepository` protocol with `bulk_upsert(Sequence[PullRequest]) -> BulkUpsertResult` and `find_by_number(repository_id, number) -> PullRequest | None`.
+- Keep BSON and PyMongo in infrastructure. Explicit mapping converts repository IDs to `ObjectId`, stored IDs back to strings, and embedded commit/review tuples to BSON arrays and back. Nullable values and UTC timestamps are preserved subject to BSON millisecond precision. No domain ID is written into `$set`.
+- Use existing unique `(repository_id, number)` identity with `UpdateOne(..., upsert=True)` and collection-level `bulk_write(..., ordered=False)`. Replace complete embedded commit/review snapshots using `$set`; do not append stale children. This requires complete upstream snapshots before persistence.
+- Limit batches to 100 PRs. Reject duplicate identities within one batch and oversized batches before writing; empty batches return zero counts. Invalid repository IDs in lookup return `None`.
+- Use explicit `WriteConcern(w="majority", j=True)`. Check acknowledgement and verify that the processed count equals the batch size before returning success.
+- `BulkUpsertResult` is frozen/slotted and records matched, modified and upserted counts; `processed_count = matched_count + upserted_count`, including unchanged matched documents.
+- Unordered bulk writes are not transactions. Partial failures propagate rather than returning a successful result. Already persisted documents remain; replay is safe for complete snapshots under the synchronization guard. The checkpoint must not advance after partial failure, and no checkpoint acknowledgement is performed inside this persistence layer.
+- No new dependency, index or schema migration is introduced by this patch.
+
+**Verification:** Eight integration tests cover round-trip mapping, repeat upsert and identity preservation, replacement of embedded snapshots, repository-scoped identity, empty batches, duplicate and oversized batch rejection, and partial write failure/replay. All four Python files parse successfully; runtime integration tests and Ruff/mypy results remain unconfirmed.
+
+**Next:** Implement GitHub PR detail, review and commit retrieval with complete snapshot guarantees (including upstream pagination and response limits). Then implement batch-aware checkpoint acknowledgement and orchestration. The existing single-record checkpoint helper is unchanged. Preserve checkpoint on any failed or incomplete batch/scan. Resolve bounded historical import and mutable pagination limitations before claiming full coverage. Installation of I-028 on the persistent development database remains separately unconfirmed.
 
 ---
 
@@ -3347,12 +3375,12 @@ docs/architecture.md
 
 - ✅ Implement repository persistence
 - 🟡 Implement pull request domain model (I-030 delivered; 16 targeted tests reported passing; full local regression pending)
-- ⬜ Implement pull request persistence
-- ⬜ Implement embedded review persistence in pull requests
-- ⬜ Implement embedded commit persistence in pull requests
+- 🟡 Implement pull request persistence (I-031 delivered; runtime integration tests pending)
+- 🟡 Implement embedded review persistence in pull requests (I-031 delivered; runtime verification pending)
+- 🟡 Implement embedded commit persistence in pull requests (I-031 delivered; runtime verification pending)
 - ⬜ Implement issue persistence
 - ✅ Implement indexes
-- 🟡 Implement idempotent upserts (repositories verified; PRs/issues pending)
+- 🟡 Implement idempotent upserts (repositories verified; PR bulk upsert delivered, runtime verification pending; issues pending)
 - ✅ Add MongoDB schema validation where useful
 - ✅ Add persistence integration tests
 
@@ -3639,13 +3667,11 @@ The purpose of this document is to prevent loss of project context between conve
 
 ## 15. Next Action
 
-### NEXT: Pull request persistence and bulk upsert
+### NEXT: GitHub pull request, review and commit retrieval
 
-Last confirmed full local suite: 153 passed in 46.18s on 2026-12-10. I-028 and I-029 are verified by regression. If not already done, stop workers and run `uv run python -m github_analytics.infrastructure.mongodb.init_db` to install the repository-wide partial unique index on the persistent development database.
+Last confirmed full local suite: 153 passed in 46.18s on 2026-12-10. I-028 and I-029 are verified by regression. I-030 and I-031 are delivered; run `uv run pytest` locally (expected 177 tests, not yet confirmed). If not already done, stop workers and run `uv run python -m github_analytics.infrastructure.mongodb.init_db` to install the repository-wide partial unique index on the persistent development database.
 
-I-030 domain patch is delivered; 16 targeted unit tests reported passing. Run `uv run pytest` locally (expected 169 tests; not yet confirmed).
-
-Implement the pull request persistence protocol, explicit BSON mapper and bounded bulk upserts by `(repository_id, number)` with complete embedded reviews and commits. Add mapper and real MongoDB integration tests, including repeat imports, nullable values, UTC round trips and partial failure handling. Define the relationship between bulk-write acknowledgement and the single-record checkpoint helper before integrating ingestion. Then implement GitHub pull request, review and commit retrieval and checkpoint-driven orchestration. Resolve bounded historical import and mutable pagination limitations before claiming full coverage. Do not expose synchronization endpoints until the applicable concurrency guard is installed and verified.
+Implement GitHub PR list/detail retrieval, paginated reviews and commits, and explicit mapping into the existing domain aggregate. Reuse shared pagination, retry and rate-limit handling. Verify completeness, upstream response limits and nullable data before replacing embedded snapshots. Add mocked HTTP tests. Then define batch-aware checkpoint acknowledgement before implementing the synchronization service. Partial bulk failures must preserve the prior checkpoint; do not treat truncated historical imports or mutable pagination as complete coverage. Do not expose synchronization endpoints until the applicable concurrency guard is installed and verified.
 
 ---
 
@@ -3716,6 +3742,7 @@ Implement the pull request persistence protocol, explicit BSON mapper and bounde
 | I-028 | Repository-wide partial unique index guard | ✅ Regression verified; 153 local tests passed; persistent DB index installation not separately confirmed |
 | I-029 | Incremental checkpoint helper with inclusive replay, acknowledged writes and bounded scan | ✅ Helper verified; 153 local tests passed; ingestion integration pending |
 | I-030 | Immutable pull request domain aggregate with embedded commits and reviews | 🟡 Implemented; 16 targeted tests reported passing; full local regression pending |
+| I-031 | Explicit BSON mapping and bounded acknowledged PR bulk upsert with complete embedded snapshots | 🟡 Implemented; 8 integration tests added; full local regression pending |
 
 ---
 
@@ -4104,6 +4131,17 @@ Implement the pull request persistence protocol, explicit BSON mapper and bounde
 - Implemented frozen/slotted PR aggregate and embedded user, author, commit and review dataclasses; immutable child tuples; UTC normalization; nullable timestamps, user identities and size metrics; derived merge status.
 - Sixteen targeted unit tests reported passing in 0.06s. Expected full local suite: 169 tests; not yet confirmed. No new dependencies or database migrations in this slice.
 - Next: pull request persistence and bounded bulk upsert, with explicit acknowledgement semantics before integration with checkpoint-driven ingestion.
+
+---
+
+### 2026-12-10 — Pull request persistence and bounded bulk upsert
+
+- Delivered I-031 in four new Python files: application protocol/result model, MongoDB mapper/repository and eight integration tests.
+- Implemented 100-record bounded unordered bulk upsert with duplicate-key prevalidation, explicit majority/journal write concern, acknowledgement/count checks and complete embedded snapshot replacement.
+- Partial failure propagates; successful writes remain replayable. Checkpoint integration is deliberately deferred.
+- Syntax checked all four files; no runtime integration results reported. Last confirmed full suite remains 153 passed; expected after I-030/I-031: 177 tests.
+- No schema migration or new dependency. I-028 persistent database index installation remains unconfirmed.
+- Next: GitHub PR detail, review and commit retrieval, then batch-aware checkpoint acknowledgement and synchronization orchestration.
 
 ---
 
