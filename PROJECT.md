@@ -35,13 +35,13 @@ A key design goal is to use MongoDB where its document-oriented model provides a
 
 ## 3. Current Project Status
 
-**Current phase:** Implementation — interrupted-run recovery verified; repository-wide guard prepared
+**Current phase:** Implementation — checkpoint helper prepared; repository-wide guard and checkpoint regression pending
 
 **Overall status:** 🟡 In progress
 
-**Current milestone:** Explicit operator recovery verified locally: 139 passed in 50.34s on 2026-12-10. Repository-wide partial unique index patch prepared; local verification pending.
+**Current milestone:** Last confirmed full local suite: 139 passed in 50.34s on 2026-12-10. Repository-wide guard (I-028) and incremental checkpoint helper (I-029) delivered; 12 targeted checkpoint unit tests reported passing, full local regression pending.
 
-**Next step:** Install the repository-wide guard patch, rerun database initialization and verify the full suite. Then finalize incremental checkpoint semantics and implement PR/issue ingestion.
+**Next step:** Verify I-028 index initialization and the full suite including I-029 (expected 153 tests). Then implement the pull request domain model and persistence, followed by checkpoint-driven ingestion.
 
 ---
 
@@ -1350,6 +1350,22 @@ Add `recover_interrupted` to the sync state protocol and MongoDB adapter. Compar
 Retain D-012. Add unique partial index `ux_sync_states_running_repository` on `repository_id` with filter `status: running`. Keep the compound unique index and independent resource checkpoints. Acquire via existing atomic upsert; recognize duplicate-key conflicts on the two known indexes only. Completion, failure and explicit recovery release exclusion via status transition. Different repositories may run concurrently. This guards active resource imports, not a future multi-resource orchestration spanning gaps between imports; if such an endpoint requires continuous ownership, implement an outer guard before exposing it.
 
 Stop application/workers and rerun `uv run python -m github_analytics.infrastructure.mongodb.init_db` to create the new index. Existing conflicting running documents must be recovered offline before index creation; never silently clear them. Update schema and integration tests, including competing resources and recovery releasing exclusion. Expected full suite: 141 tests, not yet verified.
+
+---
+
+### I-029 — Incremental Synchronization Checkpoint Strategy
+
+**Status:** Implemented as an independent application helper; 12 targeted unit tests reported passing. Full local regression pending.
+
+Add `application/checkpoint.py` (`IncrementalCheckpoint`, `SyncBudgetExceededError`) and `tests/unit/test_checkpoint.py`. No new dependencies, schema or index changes. Retain D-013 and independent nullable UTC update-time checkpoints per resource.
+
+- Scan in descending `updated_at` order; reject an observed increase. Include records equal to the previous checkpoint and stop only at a strictly older timestamp. With no checkpoint, scan until normal exhaustion.
+- `consider()` stages a record; `acknowledge()` counts it and updates the candidate high-water mark only after successful durable persistence of the complete aggregate (including child data). Never acknowledge a failed write.
+- `finish_exhausted()` is called only after normal source exhaustion, not after a pagination failure or a truncated scan. `completed_checkpoint()` rejects unfinished, failed or pending-write scans. A successful empty scan preserves the previous checkpoint (including `None`). The candidate is never older than the previous checkpoint.
+- `issue_since()` returns no filter for initial import, otherwise the previous checkpoint minus one second, serialized in UTC at second precision. The issue client must explicitly request descending update order and exclude pull request entries from issue persistence; these integrations are not implemented yet.
+- The positive `max_records` budget applies to acknowledged records; encountering another eligible record after the budget raises `SyncBudgetExceededError`. Reaching an older boundary or normal exhaustion exactly at the budget is allowed. Do not advance the durable checkpoint on a budget or pagination error. The sync service must call the failure transition and preserve the previous checkpoint; acknowledged writes may remain and must be replay-safe.
+
+**Known limitations / open work:** An initial repository larger than the configured budget (initial target approximately 500 records per resource) cannot finish under a fixed budget; repeated attempts alone do not backfill older records. Choose an explicit historical backfill or time-window strategy before claiming complete coverage of large repositories. GitHub REST pagination is not a stable snapshot; concurrent updates can shift records across pages and descending-order validation cannot detect every omission. Equal-timestamp replay is not a complete guarantee against such omissions. Investigate overlap/reconciliation when implementing ingestion. The helper is not yet wired to actual GitHub resource retrieval, bulk persistence or sync state completion; no end-to-end checkpoint advancement is verified. For bulk writes, acknowledge only confirmed durable aggregate writes and do not publish a checkpoint after partial failure.
 
 ---
 
@@ -3330,9 +3346,9 @@ docs/architecture.md
 - ⬜ Implement initial import
 - ✅ Persist synchronization state (MongoDB integration tests passed)
 - ✅ Implement atomic resource-level acquisition and run ownership checks
-- ⬜ Resolve repository-wide exclusion required by D-012 before enabling sync endpoints
+- 🟡 Verify repository-wide exclusion required by D-012 (I-028 patch delivered; index initialization and local regression pending)
 - ✅ Implement explicit offline interrupted-run recovery (I-027; 139 tests passed)
-- ⬜ Implement checkpoint-based incremental import
+- 🟡 Implement checkpoint-based incremental import (I-029 helper delivered; local regression and service integration pending)
 - ⬜ Handle interrupted synchronization with safe replay
 - ⬜ Handle partial failures
 - ⬜ Add synchronization status endpoint
@@ -3594,9 +3610,11 @@ The purpose of this document is to prevent loss of project context between conve
 
 ## 15. Next Action
 
-### NEXT: Verify repository-wide guard and finalize checkpoint strategy
+### NEXT: Verify guard and checkpoint helper, then implement pull request domain model
 
-139 tests passed in 50.34s. Manual recovery is verified. Install I-028, stop workers, initialize the new index and run `uv run pytest` (expected 141 tests). Then define incremental checkpoint boundaries, equal timestamps, bounded imports and failure replay before PR persistence and ingestion. Do not expose sync endpoints until the applicable orchestration exclusion is verified.
+Last confirmed full local suite: 139 passed in 50.34s. Ensure I-028 and I-029 patches are installed. With all workers stopped, rerun `uv run python -m github_analytics.infrastructure.mongodb.init_db` if the new index has not yet been installed. Run `uv run pytest`; expected 153 tests (141 after guard + 12 checkpoint cases), not yet confirmed.
+
+Then define pull request domain model with embedded review and commit data per D-007/D-008, UTC timestamps, and explicit mapping. Implement PR persistence and bulk upserts with integration tests before orchestration. Integrate the checkpoint helper with durable writes, error transitions and pagination completion. Resolve bounded historical import and mutable pagination limitations before claiming full coverage. Do not expose synchronization endpoints until the applicable concurrency guard is verified.
 
 ---
 
@@ -3665,6 +3683,7 @@ The purpose of this document is to prevent loss of project context between conve
 | I-026 | Persist sync state with atomic resource-level acquisition, run ownership and checkpoint preservation; verify API Retry-After forwarding | ✅ Implemented; 128 local tests passed |
 | I-027 | Explicit offline operator recovery with run ownership | ✅ Implemented; 139 local tests passed |
 | I-028 | Repository-wide partial unique index guard | 🟡 Patch prepared; local verification pending |
+| I-029 | Incremental checkpoint helper with inclusive replay, acknowledged writes and bounded scan | 🟡 Implemented; 12 targeted tests reported passing; full local verification pending |
 
 ---
 
@@ -4033,6 +4052,16 @@ The purpose of this document is to prevent loss of project context between conve
 - Manual recovery CLI and ownership CAS verified by regression; preserve checkpoint and stop all workers before recovery.
 - Prepared I-028 partial unique index patch to retain D-012; local tests and index installation pending.
 - Next: verify guard, then finalize incremental checkpoint strategy.
+
+---
+
+### 2026-12-10 — Incremental checkpoint helper
+
+- Delivered I-029 in two new files: application/checkpoint.py and tests/unit/test_checkpoint.py.
+- Implemented descending scan, inclusive checkpoint replay, UTC normalization, issue since overlap, acknowledged-write accounting, bounded record budget and completion gating.
+- Twelve targeted unit tests reported passing in 0.05s. Full local suite has not been confirmed since 139 passed; expected 153 after I-028 and I-029. I-028 index installation remains unconfirmed.
+- Documented fixed-budget initial-import limitation and mutable GitHub pagination risk; full ingestion and replay integration remain pending.
+- Next: verify both patches locally, then implement pull request domain model and persistence.
 
 ---
 
