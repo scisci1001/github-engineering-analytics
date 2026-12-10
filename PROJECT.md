@@ -35,13 +35,13 @@ A key design goal is to use MongoDB where its document-oriented model provides a
 
 ## 3. Current Project Status
 
-**Current phase:** Implementation — GitHub HTTP client resilience and synchronization preparation
+**Current phase:** Implementation — synchronization state persistence and interrupted-run recovery preparation
 
 **Overall status:** 🟡 In progress
 
-**Current milestone:** GitHub pagination and bounded retry verified locally; 109 tests passed in 24.29s on 2026-12-10. Rate-limit handling delivered; local full regression pending (49 targeted GitHub tests reported passing in the preparation environment).
+**Current milestone:** GitHub rate-limit handling, HTTP 503 Retry-After forwarding, sync state persistence and resource-level atomic acquisition verified by the full local suite: 128 passed in 34.02s on 2026-12-10 (previous rate-limit milestone: 120 passed in 25.20s).
 
-**Next step:** Verify the rate-limit patch locally, then implement sync state persistence and durable checkpoint handling.
+**Next step:** Define and implement interrupted synchronization recovery and resolve repository-wide versus resource-level synchronization exclusion before enabling sync endpoints. Then finalize incremental checkpoint semantics and implement PR/issue ingestion.
 
 ---
 
@@ -1295,13 +1295,43 @@ Centralize retries in `_get()` for transient network/timeout/protocol failures a
 
 ### I-025 — GitHub Rate-limit Handling
 
-**Status:** Implemented and delivered; 49 targeted GitHub tests reported passing in the preparation environment (38 existing + 11 new). Full local regression pending; expected 120 tests, not yet confirmed.
+**Status:** Implemented and verified locally: 120 passed in 25.20s on 2026-12-10; subsequent full regression: 128 passed in 34.02s. 49 targeted GitHub tests were previously reported passing in the preparation environment.
 
 Use `infrastructure/github/rate_limit.py` to classify HTTP 429 and rate-limit-specific 403 responses (remaining quota zero, Retry-After header, secondary-rate-limit or abuse-detection message). Ordinary 403 responses are not retried. Compute server-directed delays using Retry-After seconds or HTTP-date and, when remaining quota is zero, the reset timestamp plus a one-second margin. Use the longer applicable delay; missing primary reset prevents automatic retry. Without usable timing information for secondary limits, use `60 * 2 ** attempt` seconds. Minimum delay is one second.
 
 `github_rate_limit_max_wait_seconds` defaults to 10 seconds, range 0–300 (`GITHUB_RATE_LIMIT_MAX_WAIT_SECONDS`). This is a cumulative rate-limit sleep budget per HTTP request, not a global synchronization timeout. Share the existing retry count with transport/server retries; do not nest retry loops. If the required wait exceeds the remaining budget or no retry remains, raise `GitHubRateLimitError` with `retry_after_seconds` when finite. The FastAPI handler returns HTTP 503 and forwards `Retry-After` when available. Inject clock and sleep for deterministic tests. Log rate-limit retries without secrets.
 
-Known limits: no shared coordination across concurrent synchronization requests; no proactive quota pacing on successful responses; dedicated API test for 503 Retry-After forwarding remains outstanding. The 5xx retry path does not automatically retry responses with Retry-After or an exhausted quota. Do not equate the per-request budget with a bound on total sync duration.
+Known limits: no shared coordination across concurrent synchronization requests; no proactive quota pacing on successful responses; dedicated API tests for 503 Retry-After forwarding with and without the header are implemented and verified (I-026). The 5xx retry path does not automatically retry responses with Retry-After or an exhausted quota. Do not equate the per-request budget with a bound on total sync duration.
+
+---
+
+### I-026 — Sync State Persistence and Atomic Synchronization Guard
+
+**Status:** Implemented and verified locally; 128 tests passed in 34.02s on 2026-12-10 (eight additional test cases over the 120-test baseline).
+
+**Files added:**
+
+```text
+src/github_analytics/domain/sync_state.py
+src/github_analytics/application/sync_state_repository.py
+src/github_analytics/infrastructure/mongodb/sync_state_repository.py
+tests/api/test_rate_limit_response.py
+tests/integration/mongodb/test_sync_state_repository.py
+```
+
+Reuse the existing `sync_states` collection, schema and unique compound index `(repository_id, resource)`. No schema migration or new dependency is required for this slice. Domain identifiers are strings; conversion to BSON ObjectId stays in the MongoDB adapter. `SyncResource` distinguishes `pull_requests` and `issues`; `SyncStatus` defines `running`, `completed` and `failed`. The frozen, slotted `SyncState` dataclass represents the stored state, and `SyncOwnershipError` signals loss of ownership.
+
+The application protocol exposes `get`, `try_start`, `complete` and `fail`. `try_start` uses a single `find_one_and_update` with an upsert and a non-running status filter. The unique compound index prevents concurrent acquisition of the same key; duplicate-key conflicts with an existing state are treated as an unsuccessful acquisition (`None`). Each acquired run receives a fresh UUID hex `run_id`, a UTC start time, a zero processed count and a cleared error. The previous checkpoint and successful completion timestamp are retained; they are null on initial insertion.
+
+Completion and failure updates match the repository ID, resource, running status and run ID. They clear the active run ID and persist the processed count. Completion advances the checkpoint only on success and records `last_completed_at`; a null proposed checkpoint preserves the prior checkpoint. Failure retains the previous successful checkpoint and completion time, and stores the error. Negative processed counts and backward checkpoints are rejected. Timestamp reads are normalized to aware UTC. Stale runs cannot finalize newer state records.
+
+**Checkpoint representation:** nullable BSON Date, not a nested `updated_since` document. Persist the successful resource update-time boundary, not a transient pagination URL. The exact boundary/tie-handling and partial-import strategy remain to be implemented in the ingestion service.
+
+**Concurrency scope:** the implemented guard is per `(repository_id, resource)`, not repository-wide. Integration tests explicitly allow PR and issue state acquisitions for the same repository simultaneously. D-012 requires one synchronization per repository; retain that decision and resolve the additional orchestration-level exclusion (or explicitly revise D-012) before exposing sync endpoints. The run ID guards sync-state updates only; it is not fencing for future PR/issue data writes.
+
+**Tests verified in the full local suite:** six MongoDB integration cases (acquire/complete, failed run preserving checkpoint, eight concurrent acquisitions with one winner, independent repository/resource keys, stale-run rejection, checkpoint regression rejection) and two API cases (HTTP 503 with and without `Retry-After`, using dependency overrides). No real GitHub request is required by these tests.
+
+**Known limitation:** process termination can leave a state permanently `running`. No lease, heartbeat, timeout-based takeover or manual recovery procedure has been implemented. Do not silently release a potentially active run. Define safe recovery and ownership semantics before enabling synchronization. Actual PR/issue persistence, checkpoint-driven ingestion, sync endpoints and end-to-end replay safety remain pending.
 
 ---
 
@@ -1628,9 +1658,8 @@ Example:
   "status": "completed",
   "last_started_at": "datetime",
   "last_completed_at": "datetime",
-  "checkpoint": {
-    "updated_since": "datetime"
-  },
+  "checkpoint": "datetime",
+  "run_id": null,
   "processed_count": 487,
   "last_error": null
 }
@@ -1642,7 +1671,7 @@ Recommended unique index:
 { repository_id: 1, resource: 1 }
 ```
 
-This allows pull request and issue synchronization to fail, retry, and recover independently.
+This allows pull request and issue synchronization state to be maintained independently. The checkpoint is a nullable BSON Date and `run_id` is an optional active-run identifier (null for completed/failed runs). See I-026 for the implemented resource-level guard and the outstanding repository-wide exclusion and recovery requirements.
 
 ---
 
@@ -3246,7 +3275,7 @@ docs/architecture.md
 - ⬜ Implement issue retrieval
 - ⬜ Implement commit retrieval
 - ✅ Handle API errors and transport failures in the shared HTTP client
-- 🟡 Handle GitHub rate limits and reset semantics (implemented; local regression pending)
+- ✅ Handle GitHub rate limits and reset semantics (120-test local regression verified; 503 Retry-After API cases verified in 128-test suite)
 - ✅ Implement bounded retry/backoff
 - ✅ Add GitHub API client tests
 
@@ -3281,7 +3310,10 @@ docs/architecture.md
 ### Phase 5 — Synchronization
 
 - ⬜ Implement initial import
-- ⬜ Persist synchronization state
+- ✅ Persist synchronization state (MongoDB integration tests passed)
+- ✅ Implement atomic resource-level acquisition and run ownership checks
+- ⬜ Resolve repository-wide exclusion required by D-012 before enabling sync endpoints
+- ⬜ Define and implement interrupted-run recovery
 - ⬜ Implement checkpoint-based incremental import
 - ⬜ Handle interrupted synchronization with safe replay
 - ⬜ Handle partial failures
@@ -3544,11 +3576,17 @@ The purpose of this document is to prevent loss of project context between conve
 
 ## 15. Next Action
 
-### NEXT: Verify rate-limit handling and implement sync state persistence
+### NEXT: Define interrupted synchronization recovery and guard scope
 
-Run `uv run pytest` locally after applying the rate-limit patch. The last confirmed full suite is 109 passed in 24.29s; 120 is the expected count after the 11 new tests, not a confirmed result. Add a dedicated API test for HTTP 503 and Retry-After forwarding. Manual individual GET smoke checks and Swagger Authorize behavior remain unconfirmed, although automated regression passed.
+The full local suite is green: 128 passed in 34.02s on 2026-12-10. Rate-limit handling, API Retry-After forwarding and sync state persistence are verified. No actual PR/issue ingestion or sync endpoint exists yet.
 
-Then implement the `sync_states` persistence slice using the existing collection schema and unique `(repository_id, resource)` index. Define the domain state and application repository boundary, implement MongoDB persistence, and test state transitions, independent PR/issue checkpoints, failure recording and atomic acquisition of the synchronization guard. Preserve the last successful checkpoint on failure; advance it only after successful processing. Define recovery behavior for interrupted runs before enabling synchronization. Avoid storing transient page URLs as durable checkpoints. Continue with checkpoint-based PR and issue ingestion, then analytics.
+1. Define safe recovery when a process exits while a sync state is `running`. Compare explicit operator recovery with a bounded lease/heartbeat design; do not assume elapsed time alone proves a run is dead.
+2. Resolve the difference between the resource-level guard implemented in I-026 and the repository-wide exclusion required by D-012. Preserve D-012 until a deliberate decision changes it.
+3. Implement and test recovery, ownership checks and the applicable synchronization exclusion before enabling sync endpoints. Ensure a recovered or stale run cannot incorrectly advance checkpoints or overwrite newer work.
+4. Finalize incremental checkpoint semantics, including equal update timestamps, import/page limits, failure replay and partial imports. Advance the durable checkpoint only after the relevant import succeeds.
+5. Implement PR domain model and persistence, GitHub retrieval and PR synchronization; then issues and analytics.
+
+Manual individual GET smoke checks and Swagger Authorize behavior remain unconfirmed, although automated regression passed. Continue to run `uv run pytest` for full regression verification.
 
 ---
 
@@ -3613,7 +3651,8 @@ Then implement the `sync_states` persistence slice using the existing collection
 | I-022 | Normalize aware timestamps to UTC and decode MongoDB dates as aware datetimes | ✅ Implemented; live and automated verification passed |
 | I-023 | Follow GitHub Link headers with bounded lazy pagination and URL/payload validation | ✅ Implemented; 90 local tests passed |
 | I-024 | Add shared bounded HTTP retry with exponential backoff and jitter | ✅ Implemented; 109 local tests passed |
-| I-025 | Handle primary/secondary GitHub rate limits with bounded server-directed waiting and Retry-After forwarding | 🟡 Implemented; local regression pending |
+| I-025 | Handle primary/secondary GitHub rate limits with bounded server-directed waiting and Retry-After forwarding | ✅ Implemented; 120 local tests passed |
+| I-026 | Persist sync state with atomic resource-level acquisition, run ownership and checkpoint preservation; verify API Retry-After forwarding | ✅ Implemented; 128 local tests passed |
 
 ---
 
@@ -3957,8 +3996,22 @@ Then implement the `sync_states` persistence slice using the existing collection
 - GitHub Link-header pagination implemented with lazy page retrieval, explicit limits, same-origin validation, cycle detection and JSON payload checks. 14 new tests.
 - Shared `_get()` retry handling implemented with bounded exponential backoff, equal jitter, injectable sleep and configurable retry count. 19 new tests.
 - User confirmed full local suite after retry: 109 passed in 24.29s.
-- Rate-limit patch delivered: primary and secondary detection, server-directed waiting, shared retry budget, per-request cumulative wait cap, and 503 Retry-After forwarding. 11 new tests; 49 targeted tests reported passing in preparation environment. Expected local total 120; not yet confirmed.
-- Next: local rate-limit regression, dedicated API Retry-After test, then sync state persistence and checkpoint handling.
+- Rate-limit patch delivered: primary and secondary detection, server-directed waiting, shared retry budget, per-request cumulative wait cap, and 503 Retry-After forwarding. 11 new tests; 49 targeted tests reported passing in preparation environment. Local total subsequently confirmed: 120 passed in 25.20s.
+- Continued with sync state persistence and dedicated API Retry-After tests (see next entry).
+
+---
+
+### 2026-12-10 — Sync state persistence and atomic synchronization guard
+
+- User confirmed rate-limit regression: 120 passed in 25.20s.
+- Added the domain sync state, resource/status enums, ownership error, application protocol and MongoDB adapter.
+- Implemented atomic resource-level acquisition using the existing unique compound index; added run IDs for ownership-protected completion/failure.
+- Successful completion updates the checkpoint; failures preserve the previous checkpoint and last successful completion timestamp. Backward checkpoints are rejected.
+- Updated the documented checkpoint representation to nullable BSON Date and documented the active run ID.
+- Added six MongoDB integration tests and two HTTP 503 Retry-After API test cases.
+- User confirmed full regression: 128 passed in 34.02s. No warning was reported in the supplied result summary.
+- Resource-level exclusion is verified; repository-wide exclusion under D-012 and interrupted-run recovery remain unresolved. No PR/issue data synchronization is implemented yet.
+- Next: interrupted synchronization recovery and guard scope, then incremental checkpoint strategy and ingestion.
 
 ---
 
