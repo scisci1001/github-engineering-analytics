@@ -23,6 +23,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         token=settings.github_token,
         api_version=settings.github_api_version,
         base_url=settings.github_api_base_url,
+        retry_count=settings.github_retry_count,
+        rate_limit_max_wait_seconds=settings.github_rate_limit_max_wait_seconds,
     )
 
     app.state.mongo = mongo

@@ -23,6 +23,7 @@ def register_exception_handlers(app: FastAPI) -> None:
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={"detail": "GitHub API rate limit reached"},
+            headers={"Retry-After": str(exc.retry_after_seconds)} if exc.retry_after_seconds is not None else None,
         )
 
     @app.exception_handler(GitHubApiError)

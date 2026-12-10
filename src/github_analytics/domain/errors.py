@@ -11,4 +11,6 @@ class GitHubApiError(Exception):
 
 
 class GitHubRateLimitError(GitHubApiError):
-    pass
+    def __init__(self, status_code: int, message: str, *, retry_after_seconds: int | None = None) -> None:
+        super().__init__(status_code, message)
+        self.retry_after_seconds = retry_after_seconds

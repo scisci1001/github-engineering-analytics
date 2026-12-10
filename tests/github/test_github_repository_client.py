@@ -17,6 +17,7 @@ def create_client(handler: httpx.MockTransport) -> HttpGitHubRepositoryClient:
         api_version="2026-03-10",
         base_url="https://api.github.test",
         client=http_client,
+        retry_count=0,
     )
 
 

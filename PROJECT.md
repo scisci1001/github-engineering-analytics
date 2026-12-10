@@ -35,13 +35,13 @@ A key design goal is to use MongoDB where its document-oriented model provides a
 
 ## 3. Current Project Status
 
-**Current phase:** Implementation — repository management API and persistence
+**Current phase:** Implementation — GitHub HTTP client resilience and synchronization preparation
 
 **Overall status:** 🟡 In progress
 
-**Current milestone:** Repository listing and UTC timestamp handling verified by a successful live GET request on 2026-12-06. API hardening delivered; full local regression verification pending. Last confirmed full suite: 29 tests passed; registration E2E verified.
+**Current milestone:** GitHub pagination and bounded retry verified locally; 109 tests passed in 24.29s on 2026-12-10. Rate-limit handling delivered; local full regression pending (49 targeted GitHub tests reported passing in the preparation environment).
 
-**Next step:** Implement GitHub Link-header pagination after running the full local regression suite and checking outstanding API security/input validation cases.
+**Next step:** Verify the rate-limit patch locally, then implement sync state persistence and durable checkpoint handling.
 
 ---
 
@@ -1227,7 +1227,7 @@ The full local suite (`uv run pytest`) reported **29 passed in 20.35s**, with no
 
 ### I-020 — Repository Listing and Bounded Pagination
 
-**Status:** Implemented; live default-page request returned HTTP 200 on 2026-12-06 with one stored repository, total=1, offset=0, limit=20. Full local regression and other pagination cases remain unconfirmed.
+**Status:** Implemented; live default-page request returned HTTP 200 on 2026-12-06 with one stored repository, total=1, offset=0, limit=20. Full local automated regression subsequently passed on 2026-12-10 (90 tests, then 109 tests).
 
 `GET /repositories` is public and read-only, with `offset=0` (minimum 0), `limit=20` (range 1–100), and a response containing `items`, `total`, `offset`, and `limit`. Reusable `Page[T]` and `PageResponse[T]` separate application and API representations. MongoDB sorts by unique indexed `full_name` ascending and uses skip/limit plus count_documents. No GitHub call is needed.
 
@@ -1237,7 +1237,7 @@ Pagination is independent of UI: it bounds response size and resource use. It is
 
 ### I-021 — API Key and Repository Input Hardening
 
-**Status:** Code delivered; local verification pending.
+**Status:** Implemented; full local automated regression passed on 2026-12-10.
 
 Use FastAPI `APIKeyHeader` for the existing X-API-Key contract and OpenAPI security declaration. Missing or invalid supplied keys return 401; missing, empty, non-ASCII or non-visible-ASCII configured keys return 503. Reject non-ASCII supplied keys before constant-time comparison. Read routes stay public. Use shared repository-name parsing at the registration request boundary and GitHub client boundary, rejecting malformed paths, traversal segments, whitespace and URL metacharacters. Invalid POST names return 422. This is a conservative syntax check, not a complete GitHub naming rules implementation. No secrets are included in responses.
 
@@ -1245,7 +1245,7 @@ Use FastAPI `APIKeyHeader` for the existing X-API-Key contract and OpenAPI secur
 
 ### I-022 — UTC-aware Timestamp Handling
 
-**Status:** Implemented; live API serialization verified on 2026-12-06. Full local automated regression result pending.
+**Status:** Implemented; live API serialization verified on 2026-12-06. Full local automated regression subsequently passed on 2026-12-10.
 
 Use timezone-aware UTC datetime objects throughout the domain and persistence boundaries. Configure `AsyncMongoClient` in `MongoDatabase` with `tz_aware=True` so BSON dates are decoded as aware datetimes. MongoDB already stores BSON dates in UTC; no migration is required for the existing BSON Date fields.
 
@@ -1268,6 +1268,40 @@ tests/unit/test_timestamp_serialization.py
 The MongoDB integration fixture uses the application `MongoDatabase` configuration. Added tests for normalization, naive datetime rejection, API serialization, and MongoDB round-trip precision. A targeted preparation-environment run reported 24 passing tests; the full MongoDB suite was not run there.
 
 The user confirmed HTTP 200 for `GET /repositories` with `fastapi/fastapi`, unchanged internal ID and audit timestamps, and all four timestamps ending in `Z`. This verifies the default list response and UTC decoding/serialization against existing persisted data, not all pagination boundaries or security failure cases.
+
+---
+
+### I-023 — GitHub REST Link-header Pagination
+
+**Status:** Implemented; full local regression verified (90 tests passed in 23.46s on 2026-12-10).
+
+Use a lazy async generator `iter_pages(path, *, max_pages, params=None, per_page=100)` in the GitHub HTTP client. Follow `response.links["next"]` rather than constructing subsequent page numbers. Yield JSON arrays of objects one page at a time; the consumer can stop early when a checkpoint is reached. Validate page size (1–100) and require a positive explicit page budget. If another page exists after the budget is exhausted and the consumer continues, raise `GitHubApiError` rather than report a complete import. Validate links against the configured scheme, host and port; reject userinfo, fragments, invalid links and cycles. Preserve authentication and API-version headers. Page links are transient execution state, not durable checkpoints.
+
+Refactor repository retrieval and pagination to share `_get()`. Add 14 MockTransport pagination tests; all 19 GitHub client tests passed in the preparation environment and the complete local suite passed. No new dependency or database migration.
+
+---
+
+### I-024 — Bounded HTTP Retry with Exponential Backoff and Jitter
+
+**Status:** Implemented; full local regression verified (109 tests passed in 24.29s on 2026-12-10).
+
+Centralize retries in `_get()` for transient network/timeout/protocol failures and selected HTTP 5xx responses (500, 502, 503, 504). Ordinary permanent HTTP failures are not retried. Server-directed waiting and rate-limit failures are handled separately by I-025. Retry only the failed HTTP request, not the entire pagination sequence. Exhausted transport retries become a controlled `GitHubApiError`.
+
+`github_retry_count` defaults to 4, valid range 0–10 (`GITHUB_RETRY_COUNT`); four retries permit five total attempts. Equal jitter uses `ceiling = min(8.0, 2.0 ** attempt)` and a uniform delay between half the ceiling and the ceiling. Inject the async sleep function for deterministic tests without real waits. Log retry attempt, delay and reason without credentials. Wire settings into the application lifespan. No additional resilience dependency.
+
+19 retry tests added; 38 targeted GitHub tests passed in the preparation environment. The full local suite subsequently passed with 109 tests.
+
+---
+
+### I-025 — GitHub Rate-limit Handling
+
+**Status:** Implemented and delivered; 49 targeted GitHub tests reported passing in the preparation environment (38 existing + 11 new). Full local regression pending; expected 120 tests, not yet confirmed.
+
+Use `infrastructure/github/rate_limit.py` to classify HTTP 429 and rate-limit-specific 403 responses (remaining quota zero, Retry-After header, secondary-rate-limit or abuse-detection message). Ordinary 403 responses are not retried. Compute server-directed delays using Retry-After seconds or HTTP-date and, when remaining quota is zero, the reset timestamp plus a one-second margin. Use the longer applicable delay; missing primary reset prevents automatic retry. Without usable timing information for secondary limits, use `60 * 2 ** attempt` seconds. Minimum delay is one second.
+
+`github_rate_limit_max_wait_seconds` defaults to 10 seconds, range 0–300 (`GITHUB_RATE_LIMIT_MAX_WAIT_SECONDS`). This is a cumulative rate-limit sleep budget per HTTP request, not a global synchronization timeout. Share the existing retry count with transport/server retries; do not nest retry loops. If the required wait exceeds the remaining budget or no retry remains, raise `GitHubRateLimitError` with `retry_after_seconds` when finite. The FastAPI handler returns HTTP 503 and forwards `Retry-After` when available. Inject clock and sleep for deterministic tests. Log rate-limit retries without secrets.
+
+Known limits: no shared coordination across concurrent synchronization requests; no proactive quota pacing on successful responses; dedicated API test for 503 Retry-After forwarding remains outstanding. The 5xx retry path does not automatically retry responses with Retry-After or an exhausted quota. Do not equate the per-request budget with a bound on total sync duration.
 
 ---
 
@@ -3206,14 +3240,14 @@ docs/architecture.md
 
 - ✅ Implement authentication
 - ✅ Implement repository metadata retrieval
-- ⬜ Implement GitHub Link-header pagination
+- ✅ Implement GitHub Link-header pagination
 - ⬜ Implement pull request retrieval
 - ⬜ Implement review retrieval
 - ⬜ Implement issue retrieval
 - ⬜ Implement commit retrieval
-- 🟡 Handle API errors (repository HTTP response mapping implemented; transport failures remain pending)
-- 🟡 Handle GitHub rate limits and reset semantics (initial detection implemented; full reset/retry behavior pending)
-- ⬜ Implement bounded retry/backoff
+- ✅ Handle API errors and transport failures in the shared HTTP client
+- 🟡 Handle GitHub rate limits and reset semantics (implemented; local regression pending)
+- ✅ Implement bounded retry/backoff
 - ✅ Add GitHub API client tests
 
 ---
@@ -3238,9 +3272,9 @@ docs/architecture.md
 - ✅ Real local registration E2E and duplicate-safe upsert
 - ✅ Read endpoints by ID and full name (automated tests passed)
 - ⬜ Manual read endpoint smoke checks
-- 🟡 Repository listing and pagination (live default page verified; full regression pending)
-- 🟡 API security and input validation hardening (delivered; local verification pending)
-- 🟡 UTC-aware timestamps (live serialization verified; full regression pending)
+- ✅ Repository listing and pagination (live default page and automated regression verified)
+- ✅ API security and input validation hardening (automated regression verified)
+- ✅ UTC-aware timestamps (live serialization and automated regression verified)
 
 ---
 
@@ -3510,11 +3544,11 @@ The purpose of this document is to prevent loss of project context between conve
 
 ## 15. Next Action
 
-### NEXT: Implement GitHub Link-header pagination
+### NEXT: Verify rate-limit handling and implement sync state persistence
 
-Before adding the next slice, run `uv run pytest` locally and check outstanding security/input validation cases, including Swagger Authorize, missing/invalid keys, invalid configured keys, malformed repository names, and public GET access. Last confirmed full suite remains 29 tests; the live default repository list and UTC serialization have since been verified. Manual individual GET smoke checks and pagination boundary checks remain unconfirmed.
+Run `uv run pytest` locally after applying the rate-limit patch. The last confirmed full suite is 109 passed in 24.29s; 120 is the expected count after the 11 new tests, not a confirmed result. Add a dedicated API test for HTTP 503 and Retry-After forwarding. Manual individual GET smoke checks and Swagger Authorize behavior remain unconfirmed, although automated regression passed.
 
-Implement reusable GitHub REST pagination following the API's `Link` header `rel="next"` URL. Keep upstream ingestion pagination separate from the application's offset-based repository listing. Preserve authentication and version headers, bound resource consumption, and test single-page, multi-page, empty-page and failure behavior with HTTPX MockTransport. Treat page links as transient execution state, not durable checkpoints. Continue with bounded retries and rate-limit handling, then sync state/checkpoints and PR/issue synchronization. Do not start synchronization until the pagination and retry foundations are ready.
+Then implement the `sync_states` persistence slice using the existing collection schema and unique `(repository_id, resource)` index. Define the domain state and application repository boundary, implement MongoDB persistence, and test state transitions, independent PR/issue checkpoints, failure recording and atomic acquisition of the synchronization guard. Preserve the last successful checkpoint on failure; advance it only after successful processing. Define recovery behavior for interrupted runs before enabling synchronization. Avoid storing transient page URLs as durable checkpoints. Continue with checkpoint-based PR and issue ingestion, then analytics.
 
 ---
 
@@ -3574,9 +3608,12 @@ Implement reusable GitHub REST pagination following the API's `Link` header `rel
 | I-017 | Add RepositoryService and protected POST /repositories with centralized exception mapping and tests | ✅ Implemented |
 | I-018 | Implement repository persistence and verify real duplicate-safe registration against GitHub and MongoDB | ✅ Implemented |
 | I-019 | Add read-only repository lookup endpoints and validate the full automated suite | ✅ Implemented |
-| I-020 | Add bounded offset pagination and reusable page models | 🟡 Live default page verified; full regression pending |
-| I-021 | Harden API key handling and repository registration input | 🟡 Delivered; local tests pending |
-| I-022 | Normalize aware timestamps to UTC and decode MongoDB dates as aware datetimes | 🟡 Live serialization verified; full regression pending |
+| I-020 | Add bounded offset pagination and reusable page models | ✅ Implemented; live and automated verification passed |
+| I-021 | Harden API key handling and repository registration input | ✅ Implemented; automated regression passed |
+| I-022 | Normalize aware timestamps to UTC and decode MongoDB dates as aware datetimes | ✅ Implemented; live and automated verification passed |
+| I-023 | Follow GitHub Link headers with bounded lazy pagination and URL/payload validation | ✅ Implemented; 90 local tests passed |
+| I-024 | Add shared bounded HTTP retry with exponential backoff and jitter | ✅ Implemented; 109 local tests passed |
+| I-025 | Handle primary/secondary GitHub rate limits with bounded server-directed waiting and Retry-After forwarding | 🟡 Implemented; local regression pending |
 
 ---
 
@@ -3911,6 +3948,17 @@ Implement reusable GitHub REST pagination following the API's `Link` header `rel
 - Existing stored repository ID and timestamp values were preserved; no database migration required for existing BSON dates.
 - Default list pagination and UTC serialization verified manually. Other pagination cases, API hardening checks and the complete local regression suite remain pending confirmation.
 - Next development task: GitHub Link-header pagination, followed by bounded retries and rate-limit handling.
+
+---
+
+### 2026-12-10 — GitHub pagination, HTTP retry and rate-limit handling
+
+- User confirmed complete local suite: 90 passed in 23.46s, no warnings shown. This also verifies the previous pagination, security and UTC patches through automated regression.
+- GitHub Link-header pagination implemented with lazy page retrieval, explicit limits, same-origin validation, cycle detection and JSON payload checks. 14 new tests.
+- Shared `_get()` retry handling implemented with bounded exponential backoff, equal jitter, injectable sleep and configurable retry count. 19 new tests.
+- User confirmed full local suite after retry: 109 passed in 24.29s.
+- Rate-limit patch delivered: primary and secondary detection, server-directed waiting, shared retry budget, per-request cumulative wait cap, and 503 Retry-After forwarding. 11 new tests; 49 targeted tests reported passing in preparation environment. Expected local total 120; not yet confirmed.
+- Next: local rate-limit regression, dedicated API Retry-After test, then sync state persistence and checkpoint handling.
 
 ---
 

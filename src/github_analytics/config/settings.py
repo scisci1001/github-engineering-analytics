@@ -1,7 +1,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import PositiveInt
+from pydantic import Field, PositiveInt
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     api_key: str | None = None
     github_api_base_url: str = "https://api.github.com"
     github_api_version: str = "2026-03-10"
+    github_retry_count: int = Field(default=4, ge=0, le=10)
+    github_rate_limit_max_wait_seconds: float = Field(default=10.0, ge=0, le=300)
 
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
 
