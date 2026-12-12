@@ -8,6 +8,9 @@ from datetime import datetime
 
 import httpx
 
+from github_analytics.application.github_pull_request_client import PullRequestSummary
+from github_analytics.domain.pull_request import PullRequest
+from github_analytics.infrastructure.github.pull_request_mapper import aggregate, summary
 from github_analytics.application.github_repository_client import GitHubRepositoryClient
 from github_analytics.domain.errors import GitHubApiError, GitHubRateLimitError, RepositoryNotFoundError
 from github_analytics.domain.repository import GitHubRepository
@@ -77,6 +80,41 @@ class HttpGitHubRepositoryClient(GitHubRepositoryClient):
             github_created_at=_parse_github_datetime(payload.get("created_at")),
             github_updated_at=_parse_github_datetime(payload.get("updated_at")),
         )
+
+    async def iter_pull_request_pages(
+        self, full_name: str, *, max_pages: int
+    ) -> AsyncIterator[list[PullRequestSummary]]:
+        owner, name = split_repository_name(full_name)
+        async for page in self.iter_pages(
+            f"/repos/{owner}/{name}/pulls", max_pages=max_pages,
+            params={"state": "all", "sort": "updated", "direction": "desc"},
+        ):
+            yield [summary(item) for item in page]
+
+    async def get_pull_request(
+        self, full_name: str, repository_id: str, number: int, *, max_pages: int = 10
+    ) -> PullRequest:
+        owner, name = split_repository_name(full_name)
+        if number < 1 or max_pages < 1:
+            raise ValueError("number and max_pages must be positive")
+        path = f"/repos/{owner}/{name}/pulls/{number}"
+        response = await self._get(path)
+        try:
+            detail = response.json()
+            if not isinstance(detail, dict) or detail["number"] != number:
+                raise ValueError("Unexpected PR detail")
+            expected = detail["commits"]
+            if type(expected) is not int or expected < 0:
+                raise ValueError("Invalid commit count")
+        except (ValueError, KeyError, TypeError) as exc:
+            raise GitHubApiError(502, "Invalid GitHub PR detail") from exc
+        if expected > 250:
+            raise GitHubApiError(502, "PR exceeds GitHub commit listing limit of 250")
+        commits = [item async for page in self.iter_pages(f"{path}/commits", max_pages=max_pages) for item in page]
+        if len(commits) != expected:
+            raise GitHubApiError(502, "Incomplete GitHub PR commit snapshot")
+        reviews = [item async for page in self.iter_pages(f"{path}/reviews", max_pages=max_pages) for item in page]
+        return aggregate(detail, repository_id, commits, reviews)
 
     async def iter_pages(
         self,
