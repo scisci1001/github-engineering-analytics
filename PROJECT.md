@@ -35,13 +35,13 @@ A key design goal is to use MongoDB where its document-oriented model provides a
 
 ## 3. Current Project Status
 
-**Current phase:** Implementation — PR synchronization service verified by unit tests; API wiring next
+**Current phase:** Implementation — PR synchronization API and real initial/incremental imports verified; issue ingestion next
 
 **Overall status:** 🟡 In progress
 
-**Current milestone:** Full local regression verified through I-034: 209 passed in 68.58s on 2026-12-12. I-030 through I-033 also verified (169, 177, 187 and 197 tests respectively). Real PR ingestion is not yet verified.
+**Current milestone:** Full local regression verified through I-035: 227 passed in 68.40s on 2026-12-12. I-036: real initial PR sync completed with 491 processed records in 618.476s; repeat incremental sync completed with one processed record in 2.389s and unchanged checkpoint. Persisted sync state was inspected. Post-repeat PR document count has not yet been reported.
 
-**Next step:** Implement protected PR synchronization API endpoint and dependency wiring; verify the persistent development DB guard index before enabling real synchronization.
+**Next step:** Implement issue domain model, then issue persistence, retrieval, synchronization and API. Finish the PR E2E count/index checks and revisit long-running synchronous requests before deployment.
 
 ---
 
@@ -1355,7 +1355,7 @@ Stop application/workers and rerun `uv run python -m github_analytics.infrastruc
 
 ### I-029 — Incremental Synchronization Checkpoint Strategy
 
-**Status:** Implemented as an independent application helper; 12 targeted unit tests reported passing. Full local regression verified: 153 passed in 46.18s on 2026-12-10. PR service integration is now implemented and unit-tested (I-033/I-034); real ingestion remains pending.
+**Status:** Implemented as an independent application helper; 12 targeted unit tests reported passing. Full local regression verified: 153 passed in 46.18s on 2026-12-10. PR service integration is implemented and tested (I-033/I-034); real initial and incremental PR ingestion reported successful in I-036.
 
 Add `application/checkpoint.py` (`IncrementalCheckpoint`, `SyncBudgetExceededError`) and `tests/unit/test_checkpoint.py`. No new dependencies, schema or index changes. Retain D-013 and independent nullable UTC update-time checkpoints per resource.
 
@@ -1421,7 +1421,7 @@ tests/integration/mongodb/test_pull_request_repository.py
 
 **Verification:** Eight integration tests cover round-trip mapping, repeat upsert and identity preservation, replacement of embedded snapshots, repository-scoped identity, empty batches, duplicate and oversized batch rejection, and partial write failure/replay. All four Python files parse successfully; runtime integration tests passed in the 177-test suite. Ruff/mypy results remain unconfirmed.
 
-**Historical next step (implemented in I-032–I-034; real E2E pending):** Implement GitHub PR detail, review and commit retrieval with complete snapshot guarantees (including upstream pagination and response limits). Then implement batch-aware checkpoint acknowledgement and orchestration. The existing single-record checkpoint helper is unchanged. Preserve checkpoint on any failed or incomplete batch/scan. Resolve bounded historical import and mutable pagination limitations before claiming full coverage. Installation of I-028 on the persistent development database remains separately unconfirmed.
+**Historical next step (implemented in I-032–I-034; real E2E subsequently exercised in I-036):** Implement GitHub PR detail, review and commit retrieval with complete snapshot guarantees (including upstream pagination and response limits). Then implement batch-aware checkpoint acknowledgement and orchestration. The existing single-record checkpoint helper is unchanged. Preserve checkpoint on any failed or incomplete batch/scan. Resolve bounded historical import and mutable pagination limitations before claiming full coverage. Installation of I-028 on the persistent development database remains separately unconfirmed.
 
 ---
 
@@ -1462,12 +1462,49 @@ tests/integration/mongodb/test_pull_request_repository.py
 **Files added:** `application/pull_request_sync_service.py`, `tests/unit/services/test_pull_request_sync_service.py`.
 
 - `PullRequestSyncService` depends on `RepositoryRepository`, `GitHubPullRequestClient`, `PullRequestRepository` and `SyncStateRepository` protocols only. `synchronize(repository_id) -> SyncState` looks up the registered repository and acquires the PR resource state under the repository-wide guard. Missing repository raises `RepositoryNotFoundError`; failed acquisition raises `SyncAlreadyRunningError`.
-- Positive constructor budgets default to `max_records=500`, `max_pages=6`, `detail_max_pages=10`. Configuration and HTTP dependency wiring remain pending. The extra listing page permits checking whether the record budget actually covers the boundary.
+- Positive constructor budgets default to `max_records=500`, `max_pages=6`, `detail_max_pages=10`. Configuration and HTTP dependency wiring were subsequently implemented in I-035. The extra listing page permits checking whether the record budget actually covers the boundary.
 - Initialize tracker from acquired checkpoint; scan summaries lazily, stage eligible prefix, fetch full aggregates sequentially, reject repeated selected PR numbers, and check repository ID, number and updated timestamp against the summary (`PullRequestSnapshotChangedError`). Bulk upsert the exact selected batch, acknowledge returned processed count, stop at older boundary or normal exhaustion. Call `complete()` only after obtaining a valid completed checkpoint.
 - On processing exception or async cancellation, abort tracker and attempt `fail()` with acknowledged count and exception type only, avoiding raw upstream error text. If failure-state persistence fails, log it and re-raise the original error. Completion is outside this failure handler: ambiguous completion acknowledgement must not trigger an automatic FAILED update; inspect persisted state and use offline recovery if needed.
 - Unit tests cover success/boundary, empty scan, missing repository, acquisition conflict, bulk failure, count mismatch, changed snapshot, budget exhaustion, duplicate selected PRs, ambiguous completion, cancellation and failure-state persistence failure. No real GitHub or MongoDB calls in these service tests.
 
-**Limitations:** Cancellation cleanup is best effort; crash/ambiguous state may require operator recovery. Mutable GitHub pagination can silently omit records despite validation. Fixed-budget historical import remains unresolved for large repositories. No API endpoint or real PR import yet. Ruff/mypy results and persistent development database guard index installation remain unconfirmed. Verify the guard before enabling sync. The service itself does not provide a global request/time budget across all detail requests.
+**Limitations:** Cancellation cleanup is best effort; crash/ambiguous state may require operator recovery. Mutable GitHub pagination can silently omit records despite validation. Fixed-budget historical import remains unresolved for large repositories. API endpoint and real PR imports were subsequently exercised in I-035/I-036. Ruff/mypy results remain unconfirmed. Compass shows three sync_states indexes and the user reported initialization OK; the exact named partial unique index definition was not independently inspected. The service itself does not provide a global request/time budget across all detail requests.
+
+---
+
+### I-035 — Protected Pull Request Synchronization API
+
+**Status:** Implemented; full local regression verified: 227 passed in 68.40s on 2026-12-12 (18 additional tests).
+
+**Files:** `api/synchronization.py` and `tests/api/test_pull_request_sync.py` added; `api/dependencies.py`, `api/router.py`, `api/schemas.py`, `api/exception_handlers.py`, `config/settings.py`, `.env.example` updated.
+
+- `POST /repositories/{repository_id}/sync/pull-requests` is protected by the existing `X-API-Key` dependency; no request body. Synchronous request returns HTTP 200 and `SyncStateResponse` mapped from the domain object.
+- `get_pull_request_sync_service()` wires the existing MongoDB and GitHub clients to the repository, PR persistence and sync state abstractions. No new connection pools or lifecycle changes.
+- Resource-specific API keeps PR and future issue operations distinct while the repository-wide guard excludes concurrent runs. A combined sync endpoint is deferred.
+- Central HTTP error mapping: authentication 401 (unconfigured 503), missing repository 404, already running/changed snapshot/record budget exceeded/lost ownership 409, GitHub API failure 502, rate limit 503 with existing Retry-After forwarding. Unexpected failures are not swallowed.
+- Settings: `pr_sync_max_records=500` (1–5000), `pr_sync_max_pages=6` (1–51), `pr_sync_detail_max_pages=10` (1–20). Server configuration, not caller-controlled request parameters; `.env.example` documents defaults but is not loaded. `.env` overrides are optional.
+- API tests cover response mapping, authentication, exception mapping, Retry-After, OpenAPI security and settings validation. No new dependency or migration.
+
+### I-036 — Real Pull Request Synchronization and Incremental E2E Verification
+
+**Status:** Real initial and repeat incremental HTTP operations completed successfully on 2026-12-12; persisted initial sync state inspected. Final PR document count after replay and exact persistent index definition remain to be verified separately.
+
+Test repository: `fastapi/fastapi-cli` (the repository selected in the preceding E2E instructions); internal ID `6b1dcbd9993d58f43551c3a7`. The supplied results identify the internal ID, not the repository full name independently.
+
+| Field | Initial sync | Incremental sync |
+|---|---|---|
+| Started (UTC) | 2026-12-12T22:35:23.413Z | 2026-12-12T22:54:28.744Z |
+| Completed (UTC) | 2026-12-12T22:45:41.889Z | 2026-12-12T22:54:31.133Z |
+| Duration | 618.476s | 2.389s |
+| Processed count | 491 | 1 |
+| Checkpoint (UTC) | 2026-12-10T00:28:23Z | unchanged |
+| Status | completed | completed |
+| Run ID / last error | null / null | null / null |
+
+- Initial MongoDB sync state document inspected: `_id` `6b1dcc2b993d58f43551c3d8`; `repository_id` BSON ObjectId; checkpoint and timestamps BSON Dates; status, count and ownership fields match response.
+- The second run was approximately 259 times faster. One processed record with unchanged checkpoint is consistent with intentional inclusive boundary replay; the identity of that record was not inspected. Processed count is not modified count.
+- User resolved an initial localhost MongoDB connection timeout. Compass initially displayed one document but an empty Documents view; the user subsequently retrieved the persisted document. Root cause of the display inconsistency is not established.
+- Verify `pull_requests.countDocuments({repository_id: ObjectId("6b1dcbd9993d58f43551c3a7")})` equals 491 after replay before claiming live duplicate-count verification. Automated bulk upsert idempotency is already verified. Exact persistent `ux_sync_states_running_repository` partial unique index definition remains to be inspected.
+- The measured initial import took over ten minutes. Keep synchronous MVP for now (D-012); before cloud deployment evaluate request/client/proxy timeouts, global request/time budgets, and whether a durable asynchronous job/worker model is necessary. No change to D-012 or D-025 yet. Historical backfill, mutable pagination omissions and PRs over the commit retrieval limit remain open.
 
 ---
 
@@ -3446,17 +3483,19 @@ docs/architecture.md
 
 ### Phase 5 — Synchronization
 
-- 🟡 Implement initial import (PR service implemented and unit-tested; real import and issue import pending)
+- 🟡 Implement initial import (real PR import completed with 491 processed; issue import pending)
 - ✅ Persist synchronization state (MongoDB integration tests passed)
 - ✅ Implement atomic resource-level acquisition and run ownership checks
 - ✅ Verify repository-wide exclusion required by D-012 (I-028 integration regression passed in 153-test suite; persistent development DB index installation not separately confirmed)
 - ✅ Implement explicit offline interrupted-run recovery (I-027; 139 tests passed)
-- 🟡 Implement checkpoint-based incremental import (I-029/I-033/I-034 verified in unit/regression tests; real ingestion pending)
+- 🟡 Implement checkpoint-based incremental import (real PR repeat completed with one processed and unchanged checkpoint; issue ingestion pending)
 - ✅ Implement batch-aware checkpoint acknowledgement (197 passed)
 - ✅ Implement PR synchronization application service (209 passed)
-- ⬜ Wire protected PR synchronization API endpoint and configuration
+- ✅ Wire protected PR synchronization API endpoint and configuration (I-035; 227 passed)
+- ✅ Exercise real initial and incremental PR sync (I-036)
+- ⬜ Verify live PR document count after replay and exact persistent guard index definition
 - ⬜ Handle interrupted synchronization with safe replay
-- 🟡 Handle partial failures (PR service failure paths unit-tested; real E2E and issue paths pending)
+- 🟡 Handle partial failures (PR service failure paths unit-tested; live failure/recovery and issue paths pending)
 - ⬜ Add synchronization status endpoint
 - ⬜ Add sync metrics/logging
 - ⬜ Test restartability and idempotency
@@ -3716,15 +3755,15 @@ The purpose of this document is to prevent loss of project context between conve
 
 ## 15. Next Action
 
-### NEXT: Protected pull request synchronization API endpoint
+### NEXT: Issue domain model
 
-Full local regression is confirmed through I-034: 209 passed in 68.58s on 2026-12-12. PR retrieval, batch acknowledgement and application orchestration are implemented; no actual PR ingestion has been verified.
+Full local regression verified through I-035: 227 passed in 68.40s. I-036 initial and incremental PR synchronization completed successfully with 491 and 1 processed records respectively.
 
-- Wire `PullRequestSyncService` through FastAPI dependencies using the existing MongoDB and GitHub clients; configure positive bounded sync budgets in Settings and document environment defaults.
-- Expose an API-key protected PR synchronization operation consistent with D-012/D-016; determine the resource-specific contract before adding issue synchronization. Return an explicit response model for sync state; map missing repository, concurrent acquisition, changed snapshot, budget exhaustion and upstream errors to appropriate HTTP responses without leaking secrets. Preserve existing Retry-After handling.
-- Add API tests with dependency overrides for success, authentication, conflicts and failures. Run `uv run pytest`, then Ruff and mypy checks.
-- Before enabling real synchronization, stop workers and run `uv run python -m github_analytics.infrastructure.mongodb.init_db` if needed; verify the repository-wide partial unique index on the actual persistent development DB. Integration tests do not establish that it is installed there.
-- Perform a controlled real PR import using a small public repository within the record/detail budgets, inspect MongoDB PR and sync state documents, repeat to check incremental replay and checkpoint behavior. Do not claim complete large-repository coverage; historical backfill and mutable pagination reconciliation remain open.
+- Inspect the existing issue schema and D-008 before creating an immutable issue domain model; reuse UTC normalization and suitable shared identity types. Add focused unit tests.
+- Next implement explicit BSON mapping and bounded acknowledged issue bulk upsert, GitHub issue retrieval (exclude PR entries from the issues endpoint), incremental checkpoint integration and issue synchronization API. Preserve repository-wide exclusion and independent resource checkpoints.
+- Outstanding PR E2E checks: verify 491 persisted PR documents after replay and inspect the named partial unique index on the persistent development database; no destructive reset is required.
+- Run full local regression, Ruff and mypy. Preserve existing behavior and tests.
+- Before deployment, evaluate the measured 618.476s initial PR import against request timeouts and global budgets; consider durable asynchronous synchronization if warranted. Historical backfill, mutable pagination reconciliation and oversized PR commit snapshots remain unresolved.
 
 ---
 
@@ -3793,12 +3832,14 @@ Full local regression is confirmed through I-034: 209 passed in 68.58s on 2026-1
 | I-026 | Persist sync state with atomic resource-level acquisition, run ownership and checkpoint preservation; verify API Retry-After forwarding | ✅ Implemented; 128 local tests passed |
 | I-027 | Explicit offline operator recovery with run ownership | ✅ Implemented; 139 local tests passed |
 | I-028 | Repository-wide partial unique index guard | ✅ Regression verified; 153 local tests passed; persistent DB index installation not separately confirmed |
-| I-029 | Incremental checkpoint helper with inclusive replay, acknowledged writes and bounded scan | ✅ Helper verified; PR service integration unit-tested in I-034; real ingestion pending |
+| I-029 | Incremental checkpoint helper with inclusive replay, acknowledged writes and bounded scan | ✅ Helper verified; PR service integration unit-tested in I-034; real PR ingestion exercised in I-036 |
 | I-030 | Immutable pull request domain aggregate with embedded commits and reviews | ✅ Verified; 169 local tests passed |
 | I-031 | Explicit BSON mapping and bounded acknowledged PR bulk upsert with complete embedded snapshots | ✅ Verified; 177 local tests passed |
 | I-032 | GitHub PR summary/detail, paginated review and commit retrieval with snapshot validation | ✅ Verified; 187 local tests passed |
 | I-033 | Batch-aware checkpoint staging, acknowledgement and abort | ✅ Verified; 197 local tests passed |
-| I-034 | Pull request synchronization application service | ✅ Verified; 209 local tests passed; real E2E pending |
+| I-034 | Pull request synchronization application service | ✅ Verified; 209 local tests passed; real E2E exercised in I-036 |
+| I-035 | Protected resource-specific PR sync API, dependency wiring and bounded settings | ✅ Verified; 227 local tests passed |
+| I-036 | Real initial and incremental PR synchronization | ✅ Both runs completed; persisted initial state inspected; final duplicate-count and exact index checks pending |
 
 ---
 
@@ -4209,6 +4250,18 @@ Full local regression is confirmed through I-034: 209 passed in 68.58s on 2026-1
 - I-034 delivered PR synchronization service integrating guard acquisition, lazy retrieval, bounded batch persistence and checkpoint completion, with conservative snapshot checks and failure/cancellation handling. Local regression: 209 passed in 68.58s.
 - Real PR ingestion, HTTP endpoint wiring, Ruff/mypy verification and installation of the guard index on the persistent development database remain unconfirmed. No new dependency or migration in I-032–I-034.
 - Next: protected PR synchronization API endpoint, then controlled E2E import with a small public repository.
+
+---
+
+### 2026-12-12 — Protected PR synchronization API and real ingestion
+
+- I-035 implemented protected PR sync route, dependency wiring, configuration and centralized error mapping. Full local regression: 227 passed in 68.40s.
+- Local MongoDB connectivity restored after an initial server selection timeout; user reported initialization OK. Exact persistent partial unique index definition not independently verified.
+- I-036: initial real PR sync completed, 491 processed, 618.476s; persisted sync state document inspected after Compass display inconsistency.
+- Repeat sync completed, one processed, 2.389s, unchanged checkpoint `2026-12-10T00:28:23Z`; both runs released ownership and reported no error. Approximately 259-fold measured duration difference, not a general benchmark.
+- Final live PR document count after replay not yet reported; automated idempotency tests remain green.
+- Long initial import raises a concrete deployment timeout risk; retain D-012 for now and revisit before cloud rollout.
+- Next: issue domain model; then persistence, retrieval, synchronization and analytics.
 
 ---
 

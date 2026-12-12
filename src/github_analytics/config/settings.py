@@ -20,6 +20,10 @@ class Settings(BaseSettings):
     github_retry_count: int = Field(default=4, ge=0, le=10)
     github_rate_limit_max_wait_seconds: float = Field(default=10.0, ge=0, le=300)
 
+    pr_sync_max_records: int = Field(default=500, ge=1, le=5000)
+    pr_sync_max_pages: int = Field(default=6, ge=1, le=51)
+    pr_sync_detail_max_pages: int = Field(default=10, ge=1, le=20)
+
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
 
     model_config = SettingsConfigDict(

@@ -1,7 +1,13 @@
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 
+from github_analytics.application.checkpoint import SyncBudgetExceededError
+from github_analytics.application.pull_request_sync_service import (
+    PullRequestSnapshotChangedError,
+    SyncAlreadyRunningError,
+)
 from github_analytics.domain.errors import GitHubApiError, GitHubRateLimitError, RepositoryNotFoundError
+from github_analytics.domain.sync_state import SyncOwnershipError
 
 
 def register_exception_handlers(app: FastAPI) -> None:
@@ -35,3 +41,20 @@ def register_exception_handlers(app: FastAPI) -> None:
             status_code=status.HTTP_502_BAD_GATEWAY,
             content={"detail": "GitHub API request failed"},
         )
+
+
+    @app.exception_handler(SyncAlreadyRunningError)
+    async def sync_already_running_handler(request: Request, exc: SyncAlreadyRunningError) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": "Repository synchronization already running"})
+
+    @app.exception_handler(PullRequestSnapshotChangedError)
+    async def snapshot_changed_handler(request: Request, exc: PullRequestSnapshotChangedError) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": "Pull request snapshot changed during synchronization"})
+
+    @app.exception_handler(SyncBudgetExceededError)
+    async def sync_budget_handler(request: Request, exc: SyncBudgetExceededError) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": "Synchronization record budget exceeded"})
+
+    @app.exception_handler(SyncOwnershipError)
+    async def sync_ownership_handler(request: Request, exc: SyncOwnershipError) -> JSONResponse:
+        return JSONResponse(status_code=409, content={"detail": "Synchronization ownership lost; inspect sync state"})

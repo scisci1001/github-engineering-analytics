@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from github_analytics.domain.repository import GitHubRepository
 from github_analytics.domain.repository_name import split_repository_name
+from github_analytics.domain.sync_state import SyncResource, SyncState, SyncStatus
 
 
 class RepositoryCreateRequest(BaseModel):
@@ -62,3 +63,30 @@ class PageResponse(BaseModel, Generic[T]):
     total: int
     offset: int
     limit: int
+
+
+class SyncStateResponse(BaseModel):
+    repository_id: str
+    resource: SyncResource
+    status: SyncStatus
+    run_id: str | None
+    last_started_at: datetime
+    last_completed_at: datetime | None
+    checkpoint: datetime | None
+    processed_count: int
+    last_error: str | None
+
+    @classmethod
+    def from_domain(cls, state: SyncState) -> "SyncStateResponse":
+        return cls(
+            repository_id=state.repository_id,
+            resource=state.resource,
+            status=state.status,
+            run_id=state.run_id,
+            last_started_at=state.last_started_at,
+            last_completed_at=state.last_completed_at,
+            checkpoint=state.checkpoint,
+            processed_count=state.processed_count,
+            last_error=state.last_error,
+        )
+
